@@ -63,6 +63,8 @@ pub struct LoadConfig {
     pub threads: Option<u32>,
     pub kv_cache_type: KvCacheType,
     pub flash_attn: Option<bool>,
+    /// Jobs generated together, each in its own sequence.
+    pub parallel: u32,
 }
 
 /// Decisions made before loading the model.
@@ -215,10 +217,15 @@ pub fn context_params(cfg: &LoadConfig, plan: &Plan) -> LlamaContextParams {
         Some(false) => llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_DISABLED,
     };
     LlamaContextParams::default()
-        .with_n_ctx(NonZeroU32::new(plan.n_ctx))
+        // Without a unified KV cache, llama.cpp gives each sequence its own
+        // `n_ctx / n_seq_max` cells. A unified cache would need less memory, but
+        // there a sequence that ends frees cells in the middle, the others' next
+        // tokens land there out of order, and the changed summation order makes
+        // greedy output depend on the neighbour job.
+        .with_n_ctx(NonZeroU32::new(plan.n_ctx.saturating_mul(cfg.parallel)))
         .with_n_batch(plan.n_batch)
         .with_n_ubatch(plan.n_ubatch)
-        .with_n_seq_max(1)
+        .with_n_seq_max(cfg.parallel)
         .with_n_threads(threads)
         .with_n_threads_batch(threads)
         .with_type_k(cfg.kv_cache_type)
@@ -290,7 +297,7 @@ pub fn load_model(
             &path_c,
             &mut cparams,
             &mut margins,
-            plan.n_ctx,
+            plan.n_ctx.saturating_mul(cfg.parallel),
             llama_cpp_sys_2::GGML_LOG_LEVEL_INFO,
         ) {
             Ok(_) => {}
@@ -328,15 +335,20 @@ pub fn create_context<'m>(
         .context("unable to create the llama context")?;
 
     let n = usize::try_from(plan.n_ubatch.min(plan.n_ctx / 2).max(1))?;
+    let parallel = i32::try_from(cfg.parallel)?;
     let token = model.vocab().bos();
-    let mut batch = LlamaBatch::new(n, 1);
+    let mut batch = LlamaBatch::new(n.max(cfg.parallel as usize), 1);
     for pos in 0..n {
         batch.add(token, i32::try_from(pos)?, &[0], pos + 1 == n)?;
     }
     ctx.decode(&mut batch)
         .context("warmup prompt batch failed")?;
+    // A generation step with one token for each sequence.
     batch.clear();
     batch.add(token, i32::try_from(n)?, &[0], true)?;
+    for seq in 1..parallel {
+        batch.add(token, 0, &[seq], true)?;
+    }
     ctx.decode(&mut batch)
         .context("warmup generation step failed")?;
     ctx.clear_kv_cache();

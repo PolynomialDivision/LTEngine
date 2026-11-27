@@ -117,6 +117,10 @@ pub struct Args {
     #[arg(long, env = "LTENGINE_QUEUE_TIMEOUT", default_value_t = 60)]
     queue_timeout: u64,
 
+    /// Translations generated together in one batch; each gets its own KV cache of --ctx-size tokens
+    #[arg(long, env = "LTENGINE_PARALLEL", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=16))]
+    parallel: u32,
+
     /// Cache up to this many translations in memory (0 = off; keeps message text in RAM)
     #[arg(long, env = "LTENGINE_CACHE_SIZE", default_value_t = 0)]
     cache_size: usize,
@@ -154,6 +158,7 @@ impl Args {
                     "off" => Some(false),
                     _ => None,
                 },
+                parallel: self.parallel,
             },
             max_new_tokens: self.max_new_tokens.max(1),
             queue_size: self.queue_size,

@@ -86,7 +86,8 @@ LTEngine is tuned so that if startup succeeds, requests cannot run out of GPU me
  * **One persistent context.** The context is allocated once and warmed up with a worst-case batch before the engine reports ready. Requests reuse it; nothing is allocated per request.
  * **Small buffers.** The sliding-window KV cache is sized to the window instead of the full context (Gemma 3's 5-of-6 local layers). `--ubatch-size` defaults to 128 on GPUs below 6 GB; with Gemma's 262k vocabulary, the logits scratch buffer alone is `ubatch × 1 MiB`.
  * **No silent CPU fallback.** A CUDA build refuses to start without a usable GPU unless `--allow-cpu-fallback` (or `--cpu`) is set.
- * **Serialized inference.** One translation runs at a time; up to `--queue-size` requests wait. Beyond that, or after `--queue-timeout` seconds of waiting, requests get `503 Server busy`. If a client disconnects, its translation is cancelled.
+ * **Serialized inference.** By default one translation runs at a time; up to `--queue-size` requests wait. Beyond that, or after `--queue-timeout` seconds of waiting, requests get `503 Server busy`. If a client disconnects, its translation is cancelled.
+ * **Optional batching.** `--parallel 2` generates two waiting translations together, one token each per step. Each keeps the full `--ctx-size` and gets the same text as alone, but the KV cache is allocated once per translation. It pays off when much of the model runs on the CPU: with `translategemma-12b` CPU only, two together gave 1.8 times the tokens per second of one.
 
 | Option (env)                                 | Default | Description                                          |
 | -------------------------------------------- | ------- | ---------------------------------------------------- |
@@ -100,6 +101,7 @@ LTEngine is tuned so that if startup succeeds, requests cannot run out of GPU me
 | `--kv-cache-type` (`LTENGINE_KV_CACHE_TYPE`)  | `f16`   | `q8_0` halves KV memory                              |
 | `--flash-attn` (`LTENGINE_FLASH_ATTN`)        | `auto`  | `auto`, `on`, `off`                                  |
 | `--max-new-tokens` (`LTENGINE_MAX_NEW_TOKENS`)| 2048    | Hard cap on generated tokens                         |
+| `--parallel` (`LTENGINE_PARALLEL`)            | 1       | Translations generated together (KV cache × n)       |
 | `--queue-size` (`LTENGINE_QUEUE_SIZE`)        | 16      | Waiting requests before `503`                        |
 | `--queue-timeout` (`LTENGINE_QUEUE_TIMEOUT`)  | 60      | Seconds a request may wait                           |
 | `--cache-size` (`LTENGINE_CACHE_SIZE`)        | 0       | In-memory LRU of translations (keeps text in RAM)    |

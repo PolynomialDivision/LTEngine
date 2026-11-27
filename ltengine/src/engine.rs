@@ -7,7 +7,9 @@
 //!   at startup, so a request can never trigger a fresh GPU allocation;
 //! * inference is serialized, which is what a single small GPU wants anyway.
 //!   Parallel contexts would duplicate the KV cache and compute buffers
-//!   without batching work on the GPU;
+//!   without batching work on the GPU. With `parallel` > 1, up to that many
+//!   jobs share the context as sequences and generate one token each per
+//!   decode, which pays off when part of the model runs on the CPU;
 //! * when the queue is full, requests are rejected immediately with
 //!   "Server busy" instead of piling up;
 //! * callers that go away (HTTP client disconnect, timeout) flag their job
@@ -26,6 +28,7 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::vocab::LlamaVocab;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
@@ -130,6 +133,7 @@ pub struct Output {
 #[derive(Debug)]
 pub struct ModelInfo {
     pub prompt: PromptFormat,
+    /// Context of one job, in tokens.
     pub n_ctx: u32,
 }
 
@@ -293,6 +297,7 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
         flash_attn = config.load.flash_attn.map_or("auto", |on| if on { "on" } else { "off" }),
         max_new_tokens = config.max_new_tokens,
         queue_size = config.queue_size,
+        parallel = config.load.parallel,
         "inference settings"
     );
 
@@ -314,7 +319,7 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
                     .map_or(n_layer + 1, |n| n.min(n_layer + 1));
                 match loader::create_context(&backend, &model, &config.load, &plan) {
                     Ok(ctx) => {
-                        let info = describe_model(&model, ctx.n_ctx());
+                        let info = describe_model(&model, ctx.n_ctx() / config.load.parallel);
                         log_ready(
                             &plan,
                             n_layer,
@@ -454,6 +459,71 @@ fn ends_in_loop(tokens: &[LlamaToken]) -> bool {
     })
 }
 
+/// A job that has left the queue, from its prompt to its reply.
+struct Slot {
+    job: Job,
+    queue_time: Duration,
+    started: Instant,
+    /// Sequence id in the shared context.
+    seq: i32,
+    prompt: Vec<LlamaToken>,
+    max_new: usize,
+    generated: Vec<LlamaToken>,
+    decoder: encoding_rs::Decoder,
+    output: String,
+}
+
+impl Slot {
+    /// Take the next sampled token. `Some` when the job is over, `Some(Ok)` at
+    /// the end of generation.
+    fn push(&mut self, token: LlamaToken, vocab: &LlamaVocab) -> Option<Result<(), EngineError>> {
+        if vocab.is_eog(token) {
+            return Some(Ok(()));
+        }
+        if self.generated.len() == self.max_new {
+            warn!(
+                input_tokens = self.prompt.len(),
+                max_new = self.max_new,
+                "generation hit the output limit"
+            );
+            return Some(Err(EngineError::OutputLimit(self.max_new)));
+        }
+        let piece = vocab.token_to_piece(token, true, None);
+        // decode_to_string never grows its destination; the bound covers an incomplete
+        // UTF-8 sequence kept from the previous token.
+        let Some(bound) = self.decoder.max_utf8_buffer_length(piece.len()) else {
+            return Some(Err(EngineError::Internal(anyhow!(
+                "token output is too large to decode"
+            ))));
+        };
+        self.output.reserve(bound);
+        let (result, read, _) = self
+            .decoder
+            .decode_to_string(&piece, &mut self.output, false);
+        assert!(
+            matches!(result, encoding_rs::CoderResult::InputEmpty) && read == piece.len(),
+            "UTF-8 decoder capacity bound must consume the complete token"
+        );
+        self.generated.push(token);
+        let n_out = self.generated.len();
+        if n_out >= LOOP_CHECK_FROM
+            && n_out.is_multiple_of(LOOP_CHECK_EVERY)
+            && ends_in_loop(&self.generated)
+        {
+            warn!(
+                input_tokens = self.prompt.len(),
+                n_out, "generation stopped in a repetition loop"
+            );
+            return Some(Err(EngineError::OutputLimit(self.max_new)));
+        }
+        None
+    }
+}
+
+fn panicked() -> EngineError {
+    EngineError::Internal(anyhow!("inference panicked"))
+}
+
 struct Worker<'m> {
     model: &'m LlamaModel,
     ctx: LlamaContext<'m>,
@@ -464,6 +534,8 @@ struct Worker<'m> {
     sampler: LlamaSampler,
     max_new_tokens: u32,
     queue_timeout: Duration,
+    /// Jobs generated together, one sequence each.
+    parallel: usize,
     metrics: &'m Metrics,
 }
 
@@ -492,52 +564,204 @@ impl<'m> Worker<'m> {
             sampler: LlamaSampler::greedy(),
             max_new_tokens: config.max_new_tokens,
             queue_timeout: config.queue_timeout,
+            parallel: config.load.parallel as usize,
             metrics,
         }
     }
 
+    /// Start waiting jobs while a sequence is free, then generate one token
+    /// for every running job.
     fn serve(mut self, rx: &Receiver<Job>) {
-        while let Ok(job) = rx.recv() {
-            self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
-            let queue_time = job.enqueued_at.elapsed();
-            self.metrics.queue_duration.observe(queue_time);
-
-            let result = if job.cancelled.load(Ordering::Acquire) || job.reply.is_closed() {
-                Err(EngineError::Cancelled)
-            } else if queue_time > self.queue_timeout {
-                Err(EngineError::QueueTimeout)
-            } else {
-                self.metrics.active.fetch_add(1, Ordering::Relaxed);
-                let started = Instant::now();
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    self.generate(&job.request, &job.cancelled)
-                }))
-                .unwrap_or_else(|_| Err(EngineError::Internal(anyhow!("inference panicked"))));
-                self.ctx.clear_kv_cache();
-                self.metrics.active.fetch_sub(1, Ordering::Relaxed);
-                let inference_time = started.elapsed();
-                self.metrics.inference_duration.observe(inference_time);
-                result.map(|(text, input_tokens, output_tokens)| Output {
-                    text,
-                    input_tokens,
-                    output_tokens,
-                    queue_time,
-                    inference_time,
-                })
-            };
-
-            if let Err(err) = &result {
-                match err {
-                    EngineError::Cancelled => {
-                        self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
-                        debug!("job cancelled by client");
-                    }
-                    EngineError::Internal(e) => error!("inference error: {e:#}"),
-                    other => debug!("job rejected: {other}"),
+        let mut slots: Vec<Slot> = Vec::with_capacity(self.parallel);
+        loop {
+            while slots.len() < self.parallel {
+                let job = if slots.is_empty() {
+                    let Ok(job) = rx.recv() else { return };
+                    job
+                } else {
+                    let Ok(job) = rx.try_recv() else { break };
+                    job
+                };
+                if let Some(slot) = self.prepare(job) {
+                    self.start(slot, &mut slots);
                 }
             }
-            let _ = job.reply.send(result);
+            self.step(&mut slots);
         }
+    }
+
+    /// Queue checks, prompt and output budget. `None` if the job already got
+    /// its reply.
+    fn prepare(&mut self, job: Job) -> Option<Slot> {
+        self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
+        let queue_time = job.enqueued_at.elapsed();
+        self.metrics.queue_duration.observe(queue_time);
+        if job.cancelled.load(Ordering::Acquire) || job.reply.is_closed() {
+            self.reply(job, Err(EngineError::Cancelled));
+            return None;
+        }
+        if queue_time > self.queue_timeout {
+            self.reply(job, Err(EngineError::QueueTimeout));
+            return None;
+        }
+
+        self.metrics.active.fetch_add(1, Ordering::Relaxed);
+        let mut slot = Slot {
+            job,
+            queue_time,
+            started: Instant::now(),
+            seq: 0,
+            prompt: Vec::new(),
+            max_new: 0,
+            generated: Vec::new(),
+            decoder: encoding_rs::UTF_8.new_decoder(),
+            output: String::new(),
+        };
+        match catch_unwind(AssertUnwindSafe(|| self.tokenize(&slot.job.request)))
+            .unwrap_or_else(|_| Err(panicked()))
+        {
+            Ok((prompt, max_new)) => {
+                slot.prompt = prompt;
+                slot.max_new = max_new;
+                Some(slot)
+            }
+            Err(err) => {
+                self.finish(slot, Err(err));
+                None
+            }
+        }
+    }
+
+    /// Decode the prompt into a free sequence and take the first token.
+    fn start(&mut self, mut slot: Slot, slots: &mut Vec<Slot>) {
+        slot.seq = (0..)
+            .find(|&seq| slots.iter().all(|other| other.seq != seq))
+            .unwrap_or_default();
+        let vocab = self.model.vocab();
+        let end = match catch_unwind(AssertUnwindSafe(|| {
+            let token = self.decode_prompt(&slot)?;
+            Ok(slot.push(token, &vocab))
+        })) {
+            Ok(Ok(end)) => end,
+            Ok(Err(err)) => Some(Err(err)),
+            Err(_) => Some(Err(panicked())),
+        };
+        match end {
+            None => slots.push(slot),
+            Some(result) => {
+                self.release(slot.seq, slots.is_empty());
+                self.finish(slot, result);
+            }
+        }
+    }
+
+    /// One decode for the last token of every running job, then the next
+    /// token of each. A job that ends gets its reply at once.
+    fn step(&mut self, slots: &mut Vec<Slot>) {
+        let mut index = 0;
+        while index < slots.len() {
+            if slots[index].job.cancelled.load(Ordering::Acquire) {
+                let slot = slots.remove(index);
+                self.release(slot.seq, slots.is_empty());
+                self.finish(slot, Err(EngineError::Cancelled));
+            } else {
+                index += 1;
+            }
+        }
+        if slots.is_empty() {
+            return;
+        }
+
+        let vocab = self.model.vocab();
+        let outcome = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+            self.batch.clear();
+            for slot in slots.iter() {
+                let token = *slot
+                    .generated
+                    .last()
+                    .expect("a running job has a token to decode");
+                let pos = i32::try_from(slot.prompt.len() + slot.generated.len() - 1)?;
+                self.batch.add(token, pos, &[slot.seq], true)?;
+            }
+            self.ctx
+                .decode(&mut self.batch)
+                .context("generation decode failed")?;
+            let mut index = 0;
+            for logits in 0..slots.len() {
+                let token = self.sampler.sample(&self.ctx, i32::try_from(logits)?);
+                match slots[index].push(token, &vocab) {
+                    None => index += 1,
+                    Some(result) => {
+                        let slot = slots.remove(index);
+                        self.release(slot.seq, slots.is_empty());
+                        self.finish(slot, result);
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let err = match outcome {
+            Ok(Ok(())) => return,
+            Ok(Err(err)) => err,
+            Err(_) => anyhow!("inference panicked"),
+        };
+        // The shared decode failed: no job can go on.
+        self.ctx.clear_kv_cache();
+        for slot in slots.drain(..) {
+            self.finish(slot, Err(EngineError::Internal(anyhow!("{err:#}"))));
+        }
+    }
+
+    /// Free a finished job's sequence; the last one clears the whole cache.
+    fn release(&mut self, seq: i32, last: bool) {
+        if last {
+            self.ctx.clear_kv_cache();
+        } else {
+            // Removing a whole sequence always succeeds, also from a window-sized SWA cache.
+            let _ = self
+                .ctx
+                .clear_kv_cache_seq(Some(seq.cast_unsigned()), None, None);
+        }
+    }
+
+    fn finish(&self, slot: Slot, result: Result<(), EngineError>) {
+        self.metrics.active.fetch_sub(1, Ordering::Relaxed);
+        let inference_time = slot.started.elapsed();
+        self.metrics.inference_duration.observe(inference_time);
+        let result = result.and_then(|()| {
+            self.metrics
+                .input_tokens
+                .fetch_add(slot.prompt.len() as u64, Ordering::Relaxed);
+            self.metrics
+                .output_tokens
+                .fetch_add(slot.generated.len() as u64, Ordering::Relaxed);
+            let text = clean_model_output(&slot.output);
+            if text.is_empty() {
+                return Err(EngineError::EmptyOutput);
+            }
+            Ok(Output {
+                text: text.to_owned(),
+                input_tokens: slot.prompt.len(),
+                output_tokens: slot.generated.len(),
+                queue_time: slot.queue_time,
+                inference_time,
+            })
+        });
+        self.reply(slot.job, result);
+    }
+
+    fn reply(&self, job: Job, result: Result<Output, EngineError>) {
+        if let Err(err) = &result {
+            match err {
+                EngineError::Cancelled => {
+                    self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                    debug!("job cancelled by client");
+                }
+                EngineError::Internal(e) => error!("inference error: {e:#}"),
+                other => debug!("job rejected: {other}"),
+            }
+        }
+        let _ = job.reply.send(result);
     }
 
     fn render_prompt(&self, request: &Request) -> Result<String, EngineError> {
@@ -577,22 +801,17 @@ impl<'m> Worker<'m> {
         }
     }
 
-    /// Returns (text, prompt tokens, generated tokens).
-    fn generate(
-        &mut self,
-        request: &Request,
-        cancelled: &AtomicBool,
-    ) -> Result<(String, usize, usize), EngineError> {
-        let internal = |e: anyhow::Error| EngineError::Internal(e);
+    /// The prompt tokens and the output budget.
+    fn tokenize(&self, request: &Request) -> Result<(Vec<LlamaToken>, usize), EngineError> {
         let prompt = self.render_prompt(request)?;
         let vocab = self.model.vocab();
         let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
         if tokens.is_empty() {
-            return Err(internal(anyhow!("the prompt has no tokens")));
+            return Err(EngineError::Internal(anyhow!("the prompt has no tokens")));
         }
         let text_tokens = vocab.tokenize(request.text.as_bytes(), false, true).len();
 
-        let n_ctx = self.ctx.n_ctx() as usize;
+        let n_ctx = self.info.n_ctx as usize;
         let room = n_ctx.saturating_sub(tokens.len());
         // Require room for an output about as long as the input.
         if room < text_tokens + 8 {
@@ -602,11 +821,16 @@ impl<'m> Worker<'m> {
             });
         }
         let max_new = output_budget(text_tokens, self.max_new_tokens).min(room);
+        Ok((tokens, max_new))
+    }
 
-        self.ctx.clear_kv_cache();
+    /// Decode the prompt into the job's sequence and sample the first token.
+    fn decode_prompt(&mut self, slot: &Slot) -> Result<LlamaToken, EngineError> {
+        let internal = |e: anyhow::Error| EngineError::Internal(e);
+        let tokens = &slot.prompt;
         let last = tokens.len() - 1;
         for (chunk_index, chunk) in tokens.chunks(self.n_batch).enumerate() {
-            if cancelled.load(Ordering::Acquire) {
+            if slot.job.cancelled.load(Ordering::Acquire) {
                 return Err(EngineError::Cancelled);
             }
             self.batch.clear();
@@ -616,7 +840,7 @@ impl<'m> Worker<'m> {
                     .add(
                         token,
                         i32::try_from(pos).map_err(|e| internal(e.into()))?,
-                        &[0],
+                        &[slot.seq],
                         pos == last,
                     )
                     .map_err(|e| internal(e.into()))?;
@@ -626,76 +850,7 @@ impl<'m> Worker<'m> {
                 .context("prompt decode failed")
                 .map_err(internal)?;
         }
-
-        let mut decoder = encoding_rs::UTF_8.new_decoder();
-        let mut output = String::new();
-        let mut logits_index = self.batch.n_tokens() - 1;
-        let mut generated = Vec::new();
-        let mut n_out = 0;
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                return Err(EngineError::Cancelled);
-            }
-            let token = self.sampler.sample(&self.ctx, logits_index);
-            if vocab.is_eog(token) {
-                break;
-            }
-            if n_out == max_new {
-                warn!(
-                    input_tokens = tokens.len(),
-                    max_new, "generation hit the output limit"
-                );
-                return Err(EngineError::OutputLimit(max_new));
-            }
-            let piece = vocab.token_to_piece(token, true, None);
-            // decode_to_string never grows its destination; the bound covers an incomplete
-            // UTF-8 sequence kept from the previous token.
-            output.reserve(
-                decoder
-                    .max_utf8_buffer_length(piece.len())
-                    .context("token output is too large to decode")
-                    .map_err(internal)?,
-            );
-            let (result, read, _) = decoder.decode_to_string(&piece, &mut output, false);
-            assert!(
-                matches!(result, encoding_rs::CoderResult::InputEmpty) && read == piece.len(),
-                "UTF-8 decoder capacity bound must consume the complete token"
-            );
-            n_out += 1;
-            generated.push(token);
-            if n_out >= LOOP_CHECK_FROM && n_out % LOOP_CHECK_EVERY == 0 && ends_in_loop(&generated)
-            {
-                warn!(
-                    input_tokens = tokens.len(),
-                    n_out, "generation stopped in a repetition loop"
-                );
-                return Err(EngineError::OutputLimit(max_new));
-            }
-
-            self.batch.clear();
-            let pos = i32::try_from(tokens.len() + n_out - 1).map_err(|e| internal(e.into()))?;
-            self.batch
-                .add(token, pos, &[0], true)
-                .map_err(|e| internal(e.into()))?;
-            self.ctx
-                .decode(&mut self.batch)
-                .context("generation decode failed")
-                .map_err(internal)?;
-            logits_index = 0;
-        }
-
-        self.metrics
-            .input_tokens
-            .fetch_add(tokens.len() as u64, Ordering::Relaxed);
-        self.metrics
-            .output_tokens
-            .fetch_add(n_out as u64, Ordering::Relaxed);
-
-        let text = clean_model_output(&output);
-        if text.is_empty() {
-            return Err(EngineError::EmptyOutput);
-        }
-        Ok((text.to_owned(), tokens.len(), n_out))
+        Ok(self.sampler.sample(&self.ctx, self.batch.n_tokens() - 1))
     }
 }
 
@@ -744,6 +899,81 @@ mod tests {
         guard.0 = None;
         drop(guard);
         assert!(!flag.load(Ordering::Acquire));
+    }
+
+    /// Set `LTENGINE_TEST_MODEL` to a GGUF file to run this (CPU, two sequences).
+    #[test]
+    fn batched_jobs_match_single_ones() {
+        let Ok(model_file) = std::env::var("LTENGINE_TEST_MODEL") else {
+            return;
+        };
+        let config = EngineConfig {
+            model: String::new(),
+            model_file,
+            load: LoadConfig {
+                cpu: true,
+                allow_cpu_fallback: true,
+                gpu_layers: GpuLayers::Auto,
+                vram_margin_mib: None,
+                ctx_size: 2048,
+                batch_size: 512,
+                ubatch_size: None,
+                threads: None,
+                kv_cache_type: llama_cpp_2::context::params::KvCacheType::F16,
+                flash_attn: None,
+                parallel: 2,
+            },
+            max_new_tokens: 256,
+            queue_size: 4,
+            queue_timeout: Duration::from_secs(600),
+        };
+        let metrics = Arc::new(Metrics::default());
+        let engine = Engine::start(config, metrics.clone());
+        while engine.state() == "loading" {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let request = |text: &str| Request {
+            source: crate::languages::get_language_from_code("en"),
+            target: crate::languages::get_language_from_code("de").unwrap(),
+            format: "text".into(),
+            text: text.into(),
+        };
+        let short = "The library is closed on Monday.";
+        let long = "Tomorrow the bus takes a different route because of road works. \
+                    Please leave a little earlier and check the timetable before you go. \
+                    The usual stop near the park is not served until the end of the month.";
+        let translate = |text| {
+            let job = engine.translate(request(text));
+            async { job.await.map(|o| o.text).map_err(|e| e.to_string()) }
+        };
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let short_alone = translate(short).await;
+                let long_alone = translate(long).await;
+                assert!(short_alone.is_ok() && long_alone.is_ok());
+                let (short_both, long_both) = tokio::join!(translate(short), translate(long));
+                assert_eq!(short_both, short_alone);
+                assert_eq!(long_both, long_alone);
+
+                // Cancelled once both have started: the other one is unaffected.
+                let cancelled = async {
+                    tokio::select! {
+                        _ = translate(short) => panic!("finished before it was cancelled"),
+                        () = async {
+                            while metrics.active.load(Ordering::Relaxed) < 2 {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        } => {}
+                    }
+                };
+                let (long_again, ()) = tokio::join!(translate(long), cancelled);
+                assert_eq!(long_again, long_alone);
+                assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 1);
+            });
     }
 
     #[test]
