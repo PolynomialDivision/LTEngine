@@ -25,6 +25,7 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::LlamaToken;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
@@ -432,6 +433,27 @@ pub fn output_budget(text_tokens: usize, max_new_tokens: u32) -> usize {
     (text_tokens.saturating_mul(3) + 32).min(max_new_tokens as usize)
 }
 
+/// Longest repeated block [`ends_in_loop`] looks for, in tokens.
+const LOOP_MAX_PERIOD: usize = 16;
+/// The loop check starts after this many generated tokens and runs every
+/// [`LOOP_CHECK_EVERY`] tokens.
+const LOOP_CHECK_FROM: usize = 64;
+const LOOP_CHECK_EVERY: usize = 8;
+
+/// True when the output ends in one block of up to [`LOOP_MAX_PERIOD`] tokens
+/// repeated at least 4 times in a row. The repetition must also span 32
+/// tokens: Gemma and Qwen tokenize digits one by one, so "10000" alone is a
+/// one-token block repeated four times.
+fn ends_in_loop(tokens: &[LlamaToken]) -> bool {
+    (1..=LOOP_MAX_PERIOD).any(|n| {
+        let span = (n * 4).max(32);
+        span <= tokens.len() && {
+            let tail = &tokens[tokens.len() - span..];
+            tail.iter().zip(&tail[n..]).all(|(a, b)| a == b)
+        }
+    })
+}
+
 struct Worker<'m> {
     model: &'m LlamaModel,
     ctx: LlamaContext<'m>,
@@ -608,6 +630,7 @@ impl<'m> Worker<'m> {
         let mut decoder = encoding_rs::UTF_8.new_decoder();
         let mut output = String::new();
         let mut logits_index = self.batch.n_tokens() - 1;
+        let mut generated = Vec::new();
         let mut n_out = 0;
         loop {
             if cancelled.load(Ordering::Acquire) {
@@ -639,6 +662,15 @@ impl<'m> Worker<'m> {
                 "UTF-8 decoder capacity bound must consume the complete token"
             );
             n_out += 1;
+            generated.push(token);
+            if n_out >= LOOP_CHECK_FROM && n_out % LOOP_CHECK_EVERY == 0 && ends_in_loop(&generated)
+            {
+                warn!(
+                    input_tokens = tokens.len(),
+                    n_out, "generation stopped in a repetition loop"
+                );
+                return Err(EngineError::OutputLimit(max_new));
+            }
 
             self.batch.clear();
             let pos = i32::try_from(tokens.len() + n_out - 1).map_err(|e| internal(e.into()))?;
@@ -676,6 +708,29 @@ mod tests {
         assert_eq!(output_budget(1, 2048), 35);
         assert_eq!(output_budget(100, 2048), 332);
         assert_eq!(output_budget(5000, 2048), 2048);
+    }
+
+    fn tokens(ids: impl IntoIterator<Item = i32>) -> Vec<LlamaToken> {
+        ids.into_iter().map(LlamaToken).collect()
+    }
+
+    #[test]
+    fn loop_detection() {
+        let text = tokens(0..40);
+        let one = tokens((0..40).chain(std::iter::repeat_n(7, 32)));
+        assert!(ends_in_loop(&one));
+        assert!(!ends_in_loop(&one[..one.len() - 1]));
+
+        let five = tokens((0..40).chain((0..7).flat_map(|_| [1, 2, 3, 4, 5])));
+        assert!(ends_in_loop(&five));
+        // A loop that ended is no longer at the end.
+        assert!(!ends_in_loop(&[five.clone(), text.clone()].concat()));
+
+        // "the X and the Y and ...": repeated words, not a loop. Nor a long number.
+        let words = tokens((20..60).flat_map(|word| [1, word, 2]));
+        assert!(!ends_in_loop(&words));
+        let number = tokens((0..60).chain([1]).chain(std::iter::repeat_n(0, 9)));
+        assert!(!ends_in_loop(&number));
     }
 
     #[test]
