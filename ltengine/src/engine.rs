@@ -23,7 +23,7 @@ use anyhow::{Context, anyhow};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
+use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
@@ -563,15 +563,12 @@ impl<'m> Worker<'m> {
     ) -> Result<(String, usize, usize), EngineError> {
         let internal = |e: anyhow::Error| EngineError::Internal(e);
         let prompt = self.render_prompt(request)?;
-        let tokens = self
-            .model
-            .str_to_token(&prompt, AddBos::Always)
-            .context("failed to tokenize prompt")
-            .map_err(internal)?;
-        let text_tokens = self
-            .model
-            .str_to_token(&request.text, AddBos::Never)
-            .map_or(tokens.len(), |t| t.len());
+        let vocab = self.model.vocab();
+        let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+        if tokens.is_empty() {
+            return Err(internal(anyhow!("the prompt has no tokens")));
+        }
+        let text_tokens = vocab.tokenize(request.text.as_bytes(), false, true).len();
 
         let n_ctx = self.ctx.n_ctx() as usize;
         let room = n_ctx.saturating_sub(tokens.len());
@@ -617,7 +614,7 @@ impl<'m> Worker<'m> {
                 return Err(EngineError::Cancelled);
             }
             let token = self.sampler.sample(&self.ctx, logits_index);
-            if self.model.is_eog_token(token) {
+            if vocab.is_eog(token) {
                 break;
             }
             if n_out == max_new {
@@ -627,12 +624,20 @@ impl<'m> Worker<'m> {
                 );
                 return Err(EngineError::OutputLimit(max_new));
             }
-            let piece = self
-                .model
-                .token_to_piece(token, &mut decoder, true, None)
-                .context("failed to decode token")
-                .map_err(internal)?;
-            output.push_str(&piece);
+            let piece = vocab.token_to_piece(token, true, None);
+            // decode_to_string never grows its destination; the bound covers an incomplete
+            // UTF-8 sequence kept from the previous token.
+            output.reserve(
+                decoder
+                    .max_utf8_buffer_length(piece.len())
+                    .context("token output is too large to decode")
+                    .map_err(internal)?,
+            );
+            let (result, read, _) = decoder.decode_to_string(&piece, &mut output, false);
+            assert!(
+                matches!(result, encoding_rs::CoderResult::InputEmpty) && read == piece.len(),
+                "UTF-8 decoder capacity bound must consume the complete token"
+            );
             n_out += 1;
 
             self.batch.clear();

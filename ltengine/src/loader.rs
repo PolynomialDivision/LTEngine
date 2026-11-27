@@ -328,7 +328,7 @@ pub fn create_context<'m>(
         .context("unable to create the llama context")?;
 
     let n = usize::try_from(plan.n_ubatch.min(plan.n_ctx / 2).max(1))?;
-    let token = model.token_bos();
+    let token = model.vocab().bos();
     let mut batch = LlamaBatch::new(n, 1);
     for pos in 0..n {
         batch.add(token, i32::try_from(pos)?, &[0], pos + 1 == n)?;
