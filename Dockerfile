@@ -10,7 +10,7 @@ ARG UBUNTU_VERSION=24.04
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG RUST_VERSION=1.100.0
+ARG RUST_VERSION=1.100.1
 # GPU architectures to compile kernels for. 75 = Turing (GTX 16xx, RTX 20xx).
 # Examples: "75;86;89" for Turing + Ampere + Ada. Fewer architectures build
 # much faster and give a smaller binary.
