@@ -746,7 +746,7 @@ impl<'m> Worker<'m> {
             self.metrics
                 .output_tokens
                 .fetch_add(slot.generated.len() as u64, Ordering::Relaxed);
-            let text = clean_model_output(&slot.output);
+            let text = clean_model_output(&slot.output, &slot.job.request.text, false);
             if text.is_empty() {
                 return Err(EngineError::EmptyOutput);
             }
