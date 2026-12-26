@@ -13,9 +13,7 @@ use crate::Args;
 use crate::cache::{CacheKey, TranslationCache};
 use crate::engine::{Engine, EngineError};
 use crate::error_response::ErrorResponse;
-
 use crate::languages::{LANGUAGES, Language, detect_lang, get_language_from_code};
-
 use crate::metrics::Metrics;
 
 /// Shared state for all handlers.
