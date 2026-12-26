@@ -1512,8 +1512,32 @@ mod tests {
             }
         }
 
-        // Decoding the prompt in two steps instead of one may round
-        // differently, so this is a report and not a requirement.
+        // Without the cache, but with a batch that ends where the static part
+        // ends, the same computation runs without any saved state.
+        config.prefix_cache = 0;
+        for (pair, (source, target, _)) in MESSAGES.into_iter().enumerate().take(3) {
+            let vocab = model.vocab();
+            let info = describe_model(model, 2048, config.prompt.clone()).unwrap();
+            let language = |code| crate::languages::get_language_from_code(code).unwrap();
+            let frame = info
+                .prompt
+                .frame(Some(language(source)), language(target), "text")
+                .unwrap();
+            let prefix = PrefixCache::<()>::new(1)
+                .prefix(&frame, |text| vocab.tokenize(text.as_bytes(), true, true));
+            config.load.batch_size = u32::try_from(prefix.tokens().len()).unwrap();
+            config.load.ubatch_size = Some(config.load.batch_size);
+            with_engine(model, &config, async |engine| {
+                for index in [pair, pair + 3, pair + 6] {
+                    let (source, target, text) = MESSAGES[index];
+                    let output = translate(engine, source, target, text).await;
+                    assert_eq!(output, first[index]);
+                }
+            });
+        }
+
+        // Decoding the prompt in one step may round differently, so this is a
+        // report and not a requirement.
         let differing = without.iter().zip(&first).filter(|(a, b)| a != b);
         eprintln!("cache off / on: {} of 9 differ", differing.clone().count());
         for (off, on) in differing {
