@@ -87,8 +87,8 @@ pub struct Offload {
     pub cpu_overrides: usize,
 }
 
-fn gpu_devices() -> Vec<LlamaBackendDevice> {
-    list_llama_ggml_backend_devices()
+fn gpu_devices(backend: &LlamaBackend) -> Vec<LlamaBackendDevice> {
+    list_llama_ggml_backend_devices(backend)
         .into_iter()
         .filter(|d| {
             matches!(
@@ -100,8 +100,8 @@ fn gpu_devices() -> Vec<LlamaBackendDevice> {
 }
 
 /// Free/total VRAM in MiB summed over all GPUs.
-pub fn vram_mib() -> Option<(usize, usize)> {
-    let devices = gpu_devices();
+pub fn vram_mib(backend: &LlamaBackend) -> Option<(usize, usize)> {
+    let devices = gpu_devices(backend);
     (!devices.is_empty()).then(|| {
         devices.iter().fold((0, 0), |(f, t), d| {
             (f + d.memory_free / MIB, t + d.memory_total / MIB)
@@ -113,7 +113,7 @@ pub fn vram_mib() -> Option<(usize, usize)> {
 /// usable, unless CPU fallback was explicitly allowed.
 pub fn plan(backend: &LlamaBackend, cfg: &LoadConfig) -> Result<Plan> {
     let gpu_build = cfg!(any(feature = "cuda", feature = "vulkan", feature = "metal"));
-    let devices = gpu_devices();
+    let devices = gpu_devices(backend);
     for d in &devices {
         info!(
             backend = %d.backend,
@@ -298,6 +298,7 @@ pub fn load_model(
             &mut cparams,
             &mut margins,
             plan.n_ctx.saturating_mul(cfg.parallel),
+            None,
             llama_cpp_sys_2::GGML_LOG_LEVEL_INFO,
         ) {
             Ok(_) => {}

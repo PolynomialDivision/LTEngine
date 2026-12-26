@@ -18,7 +18,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
@@ -280,13 +280,22 @@ impl Engine {
     }
 }
 
+/// The llama.cpp backend, which a process can only initialise once.
+fn backend() -> anyhow::Result<&'static LlamaBackend> {
+    static BACKEND: OnceLock<Option<LlamaBackend>> = OnceLock::new();
+    BACKEND
+        .get_or_init(|| LlamaBackend::init().ok())
+        .as_ref()
+        .context("unable to initialise the llama.cpp backend")
+}
+
 /// Load everything, then serve jobs until the engine handle is dropped.
 fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Result<()> {
     let model_path = crate::models::load_model(&config.model, &config.model_file)?;
     info!(path = %model_path.display(), "model file");
 
-    let backend = LlamaBackend::init().context("unable to initialise the llama.cpp backend")?;
-    let plan = loader::plan(&backend, &config.load)?;
+    let backend = backend()?;
+    let plan = loader::plan(backend, &config.load)?;
     info!(
         gpu = plan.use_gpu,
         ctx_size = plan.n_ctx,
@@ -302,7 +311,7 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
     );
 
     let n_layer = loader::probe_layer_count(&model_path)?;
-    let vram_before = loader::vram_mib();
+    let vram_before = loader::vram_mib(backend);
     let mut layers = match (plan.use_gpu, config.load.gpu_layers) {
         (false, _) => Some(0),
         (true, GpuLayers::Auto) => None,
@@ -311,16 +320,17 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
 
     for attempt in 1..=MAX_LOAD_ATTEMPTS {
         let started = Instant::now();
-        let load = loader::load_model(&backend, &model_path, &config.load, &plan, layers);
+        let load = loader::load_model(backend, &model_path, &config.load, &plan, layers);
         let failure = match load {
             Ok((model, offload)) => {
                 let on_gpu = offload
                     .gpu_layers
                     .map_or(n_layer + 1, |n| n.min(n_layer + 1));
-                match loader::create_context(&backend, &model, &config.load, &plan) {
+                match loader::create_context(backend, &model, &config.load, &plan) {
                     Ok(ctx) => {
                         let info = describe_model(&model, ctx.n_ctx() / config.load.parallel);
                         log_ready(
+                            backend,
                             &plan,
                             n_layer,
                             on_gpu,
@@ -395,6 +405,7 @@ fn describe_model(model: &LlamaModel, n_ctx: u32) -> Arc<ModelInfo> {
 }
 
 fn log_ready(
+    backend: &LlamaBackend,
     plan: &loader::Plan,
     n_layer: u32,
     on_gpu: u32,
@@ -418,7 +429,7 @@ fn log_ready(
             );
         }
         if let (Some((free_before, _)), Some((free_after, total))) =
-            (vram_before, loader::vram_mib())
+            (vram_before, loader::vram_mib(backend))
         {
             info!(
                 "VRAM: {} MiB used by LTEngine, {free_after} MiB of {total} MiB free",
