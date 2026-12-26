@@ -58,6 +58,10 @@ pub struct Metrics {
     pub rejected_busy: AtomicU64,
     pub cancelled: AtomicU64,
     pub cache_hits: AtomicU64,
+    pub prefix_hits: AtomicU64,
+    pub prefix_misses: AtomicU64,
+    pub prefix_skipped: AtomicU64,
+    pub prefix_bytes: AtomicI64,
     pub input_tokens: AtomicU64,
     pub output_tokens: AtomicU64,
     pub active: AtomicI64,
@@ -115,6 +119,30 @@ impl Metrics {
             "ltengine_translate_cache_hits_total",
             "Translations served from the in-memory cache.",
             load(&self.cache_hits),
+        );
+        counter(
+            &mut out,
+            "ltengine_prefix_cache_hits_total",
+            "Prompts whose static start was restored.",
+            load(&self.prefix_hits),
+        );
+        counter(
+            &mut out,
+            "ltengine_prefix_cache_misses_total",
+            "Prompts whose static start was computed and kept.",
+            load(&self.prefix_misses),
+        );
+        counter(
+            &mut out,
+            "ltengine_prefix_cache_skipped_total",
+            "Prompts that did not start with the static tokens of their language pair.",
+            load(&self.prefix_skipped),
+        );
+        gauge(
+            &mut out,
+            "ltengine_prefix_cache_bytes",
+            "Memory used by kept prompt starts.",
+            self.prefix_bytes.load(Ordering::Relaxed),
         );
         counter(
             &mut out,

@@ -26,6 +26,7 @@ mod markers;
 mod markup;
 mod metrics;
 mod models;
+mod prefix_cache;
 mod prompt;
 mod prompt_config;
 
@@ -130,6 +131,10 @@ pub struct Args {
     #[arg(long, env = "LTENGINE_PARALLEL", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=16))]
     parallel: u32,
 
+    /// Keep the model state of the static prompt start for this many language pairs (0 = off; costs RAM, see README)
+    #[arg(long, env = "LTENGINE_PREFIX_CACHE", default_value_t = 0)]
+    prefix_cache: usize,
+
     /// Cache up to this many translations in memory (0 = off; keeps message text in RAM)
     #[arg(long, env = "LTENGINE_CACHE_SIZE", default_value_t = 0)]
     cache_size: usize,
@@ -175,6 +180,7 @@ impl Args {
                 parallel: self.parallel,
             },
             prompt,
+            prefix_cache: self.prefix_cache,
             max_new_tokens: self.max_new_tokens.max(1),
             queue_size: self.queue_size,
             queue_timeout: Duration::from_secs(self.queue_timeout),

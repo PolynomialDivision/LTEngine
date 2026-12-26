@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use llama_cpp_2::context::LlamaContext;
+use llama_cpp_2::context::session::{LlamaStateSeqFlags, SeqState};
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
@@ -38,6 +39,7 @@ use crate::languages::Language;
 use crate::loader::{self, GpuLayers, LoadConfig};
 use crate::markers::Markers;
 use crate::metrics::Metrics;
+use crate::prefix_cache::{PrefixCache, StaticPrefix};
 use crate::prompt::{Frame, Prompter};
 use crate::prompt_config::PromptConfig;
 
@@ -54,6 +56,8 @@ pub struct EngineConfig {
     pub load: LoadConfig,
     /// Prompt texts and style.
     pub prompt: PromptConfig,
+    /// Language pairs to keep the state of the static prompt start for (0 = off).
+    pub prefix_cache: usize,
     /// Absolute cap on generated tokens per request.
     pub max_new_tokens: u32,
     /// Requests that may wait for the worker while it is busy.
@@ -314,6 +318,7 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
         max_new_tokens = config.max_new_tokens,
         queue_size = config.queue_size,
         parallel = config.load.parallel,
+        prefix_cache = config.prefix_cache,
         "inference settings"
     );
 
@@ -556,6 +561,15 @@ struct Prompt {
     max_new: usize,
     /// The prompt ends inside a reasoning block.
     in_reasoning: bool,
+    /// What `tokens` starts with, if its state may be reused.
+    prefix: Option<Arc<StaticPrefix>>,
+}
+
+/// The state of a sequence that holds a static prefix and nothing else.
+struct PrefixState {
+    state: SeqState,
+    /// Positions of the sequence. Recurrent models keep only the last one.
+    positions: (i32, i32),
 }
 
 /// A job that has left the queue, from its prompt to its reply.
@@ -633,6 +647,7 @@ struct Worker<'m> {
     queue_timeout: Duration,
     /// Jobs generated together, one sequence each.
     parallel: usize,
+    prefixes: PrefixCache<PrefixState>,
     metrics: &'m Metrics,
 }
 
@@ -657,6 +672,7 @@ impl<'m> Worker<'m> {
             max_new_tokens: config.max_new_tokens,
             queue_timeout: config.queue_timeout,
             parallel: config.load.parallel as usize,
+            prefixes: PrefixCache::new(config.prefix_cache),
             metrics,
         }
     }
@@ -807,11 +823,15 @@ impl<'m> Worker<'m> {
         if last {
             self.ctx.clear_kv_cache();
         } else {
-            // Removing a whole sequence always succeeds, also from a window-sized SWA cache.
-            let _ = self
-                .ctx
-                .clear_kv_cache_seq(Some(seq.cast_unsigned()), None, None);
+            self.clear_seq(seq);
         }
+    }
+
+    fn clear_seq(&mut self, seq: i32) {
+        // Removing a whole sequence always succeeds, also from a window-sized SWA cache.
+        let _ = self
+            .ctx
+            .clear_kv_cache_seq(Some(seq.cast_unsigned()), None, None);
     }
 
     fn finish(&self, slot: Slot, result: Result<(), EngineError>) {
@@ -904,39 +924,139 @@ impl<'m> Worker<'m> {
             output_budget(text_tokens, self.max_new_tokens)
         };
         Ok(Prompt {
-            tokens,
             max_new: max_new.min(room),
             in_reasoning: frame.opens_thinking(),
+            prefix: self.reusable_prefix(&frame, &tokens),
+            tokens,
         })
+    }
+
+    /// The static start of a prompt, if the cache is on and the prompt really
+    /// starts with it.
+    fn reusable_prefix(&self, frame: &Frame, prompt: &[LlamaToken]) -> Option<Arc<StaticPrefix>> {
+        if !self.prefixes.enabled() {
+            return None;
+        }
+        let vocab = self.model.vocab();
+        let prefix = self
+            .prefixes
+            .prefix(frame, |text| vocab.tokenize(text.as_bytes(), true, true));
+        // A sliding window that is shorter than the prefix has lost its start.
+        let window = self.model.n_swa() as usize;
+        let fits = window == 0 || prefix.tokens().len() <= window;
+        if fits && prefix.starts(prompt) {
+            return Some(prefix);
+        }
+        debug!(
+            prefix_tokens = prefix.tokens().len(),
+            "no reusable prompt start"
+        );
+        self.metrics.prefix_skipped.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Fill a sequence with a static prefix: from the cache, or by decoding
+    /// it, and then the state is kept. The sequence is emptied first and gets
+    /// only the prefix, so a kept state never contains anything of a message.
+    fn load_prefix(&mut self, prefix: &Arc<StaticPrefix>, seq: i32) -> anyhow::Result<()> {
+        let started = Instant::now();
+        let tokens = prefix.tokens();
+        self.clear_seq(seq);
+        if let Some(kept) = self.prefixes.get(prefix) {
+            let restored = self.ctx.state_seq_set(&kept.state, seq);
+            let expected = kept.positions;
+            if restored.is_ok() && self.positions(seq) == expected {
+                self.metrics.prefix_hits.fetch_add(1, Ordering::Relaxed);
+                debug!(tokens = tokens.len(), elapsed = ?started.elapsed(), "prompt start reused");
+                return Ok(());
+            }
+            warn!(?restored, "a kept prompt start could not be restored");
+            self.prefixes.remove(prefix);
+            self.clear_seq(seq);
+        }
+
+        self.metrics.prefix_misses.fetch_add(1, Ordering::Relaxed);
+        self.decode(tokens, 0, seq, None)?;
+        let positions = self.positions(seq);
+        if usize::try_from(positions.1).ok() != Some(tokens.len() - 1) {
+            warn!(?positions, "unexpected positions, prompt start not kept");
+            return Ok(());
+        }
+        match self.ctx.state_seq_get(seq, LlamaStateSeqFlags::empty()) {
+            Ok(state) => {
+                info!(
+                    tokens = tokens.len(),
+                    kib = state.byte_len() / 1024,
+                    "keeping the state of a prompt start"
+                );
+                self.prefixes
+                    .insert(prefix.clone(), PrefixState { state, positions });
+            }
+            Err(err) => warn!("prompt start not kept: {err}"),
+        }
+        let bytes: usize = self.prefixes.states().map(|s| s.state.byte_len()).sum();
+        self.metrics
+            .prefix_bytes
+            .store(i64::try_from(bytes)?, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// First and last position in a sequence, -1 if it is empty.
+    fn positions(&self, seq: i32) -> (i32, i32) {
+        (
+            self.ctx.kv_cache_seq_pos_min(seq),
+            self.ctx.kv_cache_seq_pos_max(seq),
+        )
     }
 
     /// Decode the prompt into the job's sequence and sample the first token.
     fn decode_prompt(&mut self, slot: &Slot) -> Result<LlamaToken, EngineError> {
-        let internal = |e: anyhow::Error| EngineError::Internal(e);
-        let tokens = &slot.prompt.tokens;
-        let last = tokens.len() - 1;
-        for (chunk_index, chunk) in tokens.chunks(self.n_batch).enumerate() {
-            if slot.job.cancelled.load(Ordering::Acquire) {
-                return Err(EngineError::Cancelled);
+        let mut done = 0;
+        if let Some(prefix) = &slot.prompt.prefix {
+            self.load_prefix(prefix, slot.seq)
+                .map_err(EngineError::Internal)?;
+            done = prefix.tokens().len();
+        }
+        let finished = self
+            .decode(
+                &slot.prompt.tokens[done..],
+                done,
+                slot.seq,
+                Some(&slot.job.cancelled),
+            )
+            .map_err(EngineError::Internal)?;
+        if !finished {
+            return Err(EngineError::Cancelled);
+        }
+        Ok(self.sampler.sample(&self.ctx, self.batch.n_tokens() - 1))
+    }
+
+    /// Append prompt tokens to a sequence that ends before position `from`.
+    /// The last one gets logits. False if `cancelled` was set on the way.
+    fn decode(
+        &mut self,
+        tokens: &[LlamaToken],
+        from: usize,
+        seq: i32,
+        cancelled: Option<&AtomicBool>,
+    ) -> anyhow::Result<bool> {
+        let end = from + tokens.len();
+        let mut pos = from;
+        for chunk in tokens.chunks(self.n_batch) {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Ok(false);
             }
             self.batch.clear();
-            for (offset, &token) in chunk.iter().enumerate() {
-                let pos = chunk_index * self.n_batch + offset;
+            for &token in chunk {
                 self.batch
-                    .add(
-                        token,
-                        i32::try_from(pos).map_err(|e| internal(e.into()))?,
-                        &[slot.seq],
-                        pos == last,
-                    )
-                    .map_err(|e| internal(e.into()))?;
+                    .add(token, i32::try_from(pos)?, &[seq], pos + 1 == end)?;
+                pos += 1;
             }
             self.ctx
                 .decode(&mut self.batch)
-                .context("prompt decode failed")
-                .map_err(internal)?;
+                .context("prompt decode failed")?;
         }
-        Ok(self.sampler.sample(&self.ctx, self.batch.n_tokens() - 1))
+        Ok(true)
     }
 }
 
@@ -1061,12 +1181,16 @@ mod tests {
         assert!(!known.is_empty());
     }
 
-    /// Set `LTENGINE_TEST_MODEL` to a GGUF file to run this (CPU, two sequences).
-    #[test]
-    fn batched_jobs_match_single_ones() {
-        let Ok(model_file) = std::env::var("LTENGINE_TEST_MODEL") else {
-            return;
-        };
+    /// The model of the tests that translate: set `LTENGINE_TEST_MODEL` to a
+    /// GGUF file and, if it needs one, `LTENGINE_TEST_PROMPT_CONFIG` to a
+    /// prompt config. Use a release build; a debug build is very slow.
+    fn test_model() -> Option<(&'static LlamaModel, EngineConfig)> {
+        static MODEL: OnceLock<LlamaModel> = OnceLock::new();
+        let model_file = std::env::var("LTENGINE_TEST_MODEL").ok()?;
+        let prompt = std::env::var("LTENGINE_TEST_PROMPT_CONFIG").map_or_else(
+            |_| PromptConfig::default(),
+            |path| PromptConfig::load(std::path::Path::new(&path)).unwrap(),
+        );
         let config = EngineConfig {
             model: String::new(),
             model_file,
@@ -1083,58 +1207,209 @@ mod tests {
                 flash_attn: None,
                 parallel: 2,
             },
-            prompt: PromptConfig::default(),
+            prompt,
+            prefix_cache: 0,
             max_new_tokens: 256,
-            queue_size: 4,
-            queue_timeout: Duration::from_secs(600),
+            queue_size: 16,
+            queue_timeout: Duration::from_secs(3600),
         };
+        let model = MODEL.get_or_init(|| {
+            let backend = backend().unwrap();
+            let plan = loader::plan(backend, &config.load).unwrap();
+            let path = std::path::Path::new(&config.model_file);
+            loader::load_model(backend, path, &config.load, &plan, Some(0))
+                .unwrap()
+                .0
+        });
+        Some((model, config))
+    }
+
+    /// Run `test` against a worker with a fresh context.
+    fn with_engine<T>(
+        model: &LlamaModel,
+        config: &EngineConfig,
+        test: impl AsyncFnOnce(&Engine) -> T,
+    ) -> T {
+        let backend = backend().unwrap();
+        let plan = loader::plan(backend, &config.load).unwrap();
         let metrics = Arc::new(Metrics::default());
-        let engine = Engine::start(config, metrics.clone());
-        while engine.state() == "loading" {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let request = |text: &str| Request {
-            source: crate::languages::get_language_from_code("en"),
-            target: crate::languages::get_language_from_code("de").unwrap(),
-            format: "text".into(),
-            text: text.into(),
+        let (jobs, rx) = sync_channel(config.queue_size);
+        let (ready, info) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker_metrics = metrics.clone();
+            scope.spawn(move || {
+                let ctx = loader::create_context(backend, model, &config.load, &plan).unwrap();
+                let n_ctx = ctx.n_ctx() / config.load.parallel;
+                let info = describe_model(model, n_ctx, config.prompt.clone()).unwrap();
+                ready.send(info.clone()).unwrap();
+                Worker::new(model, ctx, info, config, &worker_metrics).serve(&rx);
+            });
+            // Dropping the engine ends the worker.
+            let engine = Engine {
+                shared: Arc::new(Shared {
+                    status: RwLock::new(Status::Ready(info.recv().unwrap())),
+                    metrics,
+                }),
+                jobs,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(test(&engine))
+        })
+    }
+
+    async fn translate(engine: &Engine, source: &str, target: &str, text: &str) -> String {
+        let language = crate::languages::get_language_from_code;
+        engine
+            .translate(Request {
+                source: language(source),
+                target: language(target).unwrap(),
+                format: "text".into(),
+                text: text.into(),
+            })
+            .await
+            .unwrap()
+            .text
+    }
+
+    #[test]
+    fn batched_jobs_match_single_ones() {
+        let Some((model, config)) = test_model() else {
+            return;
         };
         let short = "The library is closed on Monday.";
         let long = "Tomorrow the bus takes a different route because of road works. \
                     Please leave a little earlier and check the timetable before you go. \
                     The usual stop near the park is not served until the end of the month.";
-        let translate = |text| {
-            let job = engine.translate(request(text));
-            async { job.await.map(|o| o.text).map_err(|e| e.to_string()) }
-        };
+        with_engine(model, &config, async |engine| {
+            let short_alone = translate(engine, "en", "de", short).await;
+            let long_alone = translate(engine, "en", "de", long).await;
+            let (short_both, long_both) = tokio::join!(
+                translate(engine, "en", "de", short),
+                translate(engine, "en", "de", long)
+            );
+            assert_eq!(short_both, short_alone);
+            assert_eq!(long_both, long_alone);
 
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let short_alone = translate(short).await;
-                let long_alone = translate(long).await;
-                assert!(short_alone.is_ok() && long_alone.is_ok());
-                let (short_both, long_both) = tokio::join!(translate(short), translate(long));
-                assert_eq!(short_both, short_alone);
-                assert_eq!(long_both, long_alone);
-
-                // Cancelled once both have started: the other one is unaffected.
-                let cancelled = async {
-                    tokio::select! {
-                        _ = translate(short) => panic!("finished before it was cancelled"),
-                        () = async {
-                            while metrics.active.load(Ordering::Relaxed) < 2 {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        } => {}
+            // Cancelled once both have started: the other one is unaffected.
+            let metrics = &engine.shared.metrics;
+            let cancelled = async {
+                tokio::select! {
+                    _ = translate(engine, "en", "de", short) => {
+                        panic!("finished before it was cancelled")
                     }
-                };
-                let (long_again, ()) = tokio::join!(translate(long), cancelled);
-                assert_eq!(long_again, long_alone);
-                assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 1);
-            });
+                    () = async {
+                        while metrics.active.load(Ordering::Relaxed) < 2 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    } => {}
+                }
+            };
+            let (long_again, ()) = tokio::join!(translate(engine, "en", "de", long), cancelled);
+            assert_eq!(long_again, long_alone);
+            assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    /// Source, target and message; three language pairs, interleaved.
+    const MESSAGES: [(&str, &str, &str); 9] = [
+        (
+            "de",
+            "en",
+            "Der Aufzug steckt seit heute früh im dritten Stock fest.",
+        ),
+        (
+            "en",
+            "de",
+            "The Zanzibar parcel is with the neighbours on floor 7.",
+        ),
+        ("en", "uk", "Can someone water the plants while I am away?"),
+        (
+            "de",
+            "en",
+            "42 Eier, 3 Liter Milch und ein Kilo Quittenmarmelade 😅",
+        ),
+        ("en", "de", "Who took my umbrella?"),
+        ("en", "uk", "The meeting moved to Thursday at 18:30."),
+        ("de", "en", "Привіт zusammen, wer kommt mit zum Grillen?"),
+        ("en", "de", "(quiet hours start at ten, please)"),
+        (
+            "en",
+            "uk",
+            "\"Quasimodo\" is the password for the film quiz.",
+        ),
+    ];
+
+    #[test]
+    fn reusing_the_prompt_start_does_not_change_translations() {
+        let Some((model, mut config)) = test_model() else {
+            return;
+        };
+        let run = async |engine: &Engine| {
+            let mut outputs = Vec::new();
+            for (source, target, text) in MESSAGES {
+                outputs.push(translate(engine, source, target, text).await);
+            }
+            outputs
+        };
+        let without = with_engine(model, &config, run);
+
+        config.prefix_cache = 2; // fewer than pairs: every state gets dropped again
+        let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+        let dropped = with_engine(model, &config, async |engine| {
+            let outputs = run(engine).await;
+            let metrics = &engine.shared.metrics;
+            assert_eq!(load(&metrics.prefix_hits), 0);
+            assert_eq!(load(&metrics.prefix_misses), 9);
+            outputs
+        });
+
+        config.prefix_cache = 3;
+        let (first, second, alone, together) = with_engine(model, &config, async |engine| {
+            let first = run(engine).await;
+            let second = run(engine).await;
+            let metrics = &engine.shared.metrics;
+            assert_eq!(load(&metrics.prefix_misses), 3);
+            assert_eq!(load(&metrics.prefix_hits), 15);
+            assert_eq!(load(&metrics.prefix_skipped), 0);
+            assert!(metrics.prefix_bytes.load(Ordering::Relaxed) > 0);
+
+            // Two messages of one pair at the same time.
+            let [a, b] = [MESSAGES[1].2, MESSAGES[4].2];
+            let alone = (second[1].clone(), second[4].clone());
+            let together = tokio::join!(
+                translate(engine, "en", "de", a),
+                translate(engine, "en", "de", b)
+            );
+            (first, second, alone, together)
+        });
+        // Miss or hit makes no difference, nor does a neighbour.
+        assert_eq!(first, second);
+        assert_eq!(first, dropped);
+        assert_eq!(together, alone);
+
+        // Nothing of the previous message of the pair shows up.
+        for (index, foreign) in [
+            (4, ["Sansibar", "Zanzibar", "7"]),
+            (7, ["Regenschirm", "Schirm", "Zanzibar"]),
+            (3, ["elevator", "lift", "third"]),
+            (6, ["42", "quince", "milk"]),
+            (8, ["18:30", "четвер", "Thursday"]),
+        ] {
+            for word in foreign {
+                assert!(!second[index].contains(word), "{word}: {}", second[index]);
+            }
+        }
+
+        // Decoding the prompt in two steps instead of one may round
+        // differently, so this is a report and not a requirement.
+        let differing = without.iter().zip(&first).filter(|(a, b)| a != b);
+        eprintln!("cache off / on: {} of 9 differ", differing.clone().count());
+        for (off, on) in differing {
+            eprintln!("off: {off}\non:  {on}");
+        }
     }
 
     #[test]
