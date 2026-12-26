@@ -144,7 +144,7 @@ impl Metrics {
         counter(
             &mut out,
             "ltengine_prefix_cache_skipped_total",
-            "Prompts that did not start with the static tokens of their language pair.",
+            "Prompts that did not start with their static tokens.",
             load(&self.prefix_skipped),
         );
         counter(

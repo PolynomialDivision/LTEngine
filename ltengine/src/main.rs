@@ -135,7 +135,7 @@ pub struct Args {
     #[arg(long, env = "LTENGINE_PARALLEL", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=16))]
     parallel: u32,
 
-    /// Keep the model state of the static prompt start for this many language pairs (0 = off; costs RAM, see README)
+    /// Keep the model state after this many static prompt starts, at least one per language pair (0 = off; costs RAM, see README)
     #[arg(long, env = "LTENGINE_PREFIX_CACHE", default_value_t = 0)]
     prefix_cache: usize,
 

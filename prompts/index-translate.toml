@@ -8,10 +8,12 @@ profile = "chat"
 thinking = false
 
 [style]
-all = """
-1. 【硬性要求】原文中的占位符（如 @@1@@）必须原样保留
-2. 【硬性要求】原文中的所有表情符号必须原样保留
-3. 【注意】这是朋友之间的非正式聊天，语气要随意；{rule}"""
+# The two conditional parts are only in the prompt of messages that contain a
+# token like @@1@@ or an emoji. Without one, a model may make them up.
+# Their number varies, so every rule has the number 1, as Markdown lists allow.
+all = "{if_placeholder}{if_emoji}1. 【注意】这是朋友之间的非正式聊天，语气要随意；{rule}"
+if_placeholder = "1. 【硬性要求】原文中的占位符（如 @@1@@）必须原样保留\n"
+if_emoji = "1. 【硬性要求】原文中的所有表情符号必须原样保留\n"
 
 [style.target]
 default = "保持随意的口语语气"
@@ -59,6 +61,6 @@ user_html = """
 
 【约束要求】
 {style}
-4. 【硬性要求】原文中的HTML标签必须原样保留
+1. 【硬性要求】原文中的HTML标签必须原样保留
 
 只输出译文，不要有任何额外说明。"""

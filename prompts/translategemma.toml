@@ -6,7 +6,11 @@
 profile = "translategemma"
 
 [style]
-all = "The text is an informal chat message between friends: {rule}, keep tokens like @@1@@ exactly as they are, keep all emojis, and do not add anything of your own."
+# The two conditional parts are only in the prompt of messages that contain a
+# token like @@1@@ or an emoji. Without one, a model may make them up.
+all = "The text is an informal chat message between friends: {rule}{if_placeholder}{if_emoji}, and do not add anything of your own."
+if_placeholder = ", keep tokens like @@1@@ exactly as they are"
+if_emoji = ", keep all emojis"
 
 [style.target]
 default = "keep the casual tone"

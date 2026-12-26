@@ -4,7 +4,11 @@ profile = "chat"
 thinking = false
 
 [style]
-all = "The chat is informal: {rule}. Copy tokens like @@1@@ unchanged. Copy all emojis unchanged."
+# The two conditional parts are only in the prompt of messages that contain a
+# token like @@1@@ or an emoji. Without one, a model may make them up.
+all = "The chat is informal: {rule}.{if_placeholder}{if_emoji}"
+if_placeholder = " Copy tokens like @@1@@ unchanged."
+if_emoji = " Copy all emojis unchanged."
 
 [style.target]
 default = "keep the casual tone"

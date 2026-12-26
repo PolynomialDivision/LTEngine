@@ -13,7 +13,8 @@
 //!   texts come from the prompt config (`prompt_config.rs`).
 //!
 //! Templates never see the message. They are rendered around a stand-in, and
-//! the message goes into the resulting [`Frame`] as it is.
+//! the message goes into the resulting [`Frame`] as it is. All a frame knows
+//! about the message is [`Contents`]: which of four fixed variants to use.
 
 use std::collections::HashMap;
 
@@ -23,12 +24,14 @@ use tracing::{info, warn};
 
 use crate::chat_template::{ChatTemplate, SpecialTokens};
 use crate::languages::Language;
-use crate::prompt_config::{Profile, PromptConfig};
+use crate::prompt_config::{Contents, Profile, PromptConfig};
 
 const TEMPLATE_NAME: &str = "chat";
 
 /// A rendered prompt without its message: what the template puts before and
-/// after it. Depends on the languages and the format of a request only.
+/// after it. Depends on the languages and the format of a request and on
+/// [`Contents`], so there are at most four frames per language pair and
+/// format, and none of them holds anything of a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub before: String,
@@ -194,14 +197,18 @@ impl Prompter {
                 .ok_or_else(|| anyhow!("no language {code}"))
         };
         let (source, target) = (language("en")?, language("de")?);
+        let mut opens_thinking = false;
         for format in ["text", "html"] {
-            let frame = self.frame(Some(source), target, format)?;
-            if self.chat.is_some() {
-                self.frame(None, target, format)?;
+            for contents in Contents::ALL {
+                let frame = self.frame(Some(source), target, format, contents)?;
+                opens_thinking |= frame.opens_thinking();
+                if self.chat.is_some() {
+                    self.frame(None, target, format, contents)?;
+                }
             }
-            if frame.opens_thinking() && !self.config.thinking {
-                warn!("the chat template always opens a reasoning block: expect slow translations");
-            }
+        }
+        if opens_thinking && !self.config.thinking {
+            warn!("the chat template always opens a reasoning block: expect slow translations");
         }
         Ok(())
     }
@@ -213,15 +220,18 @@ impl Prompter {
         source: Option<&Language>,
         target: &Language,
         format: &str,
+        contents: Contents,
     ) -> Result<Frame> {
         match (&self.format, &self.chat) {
             (PromptFormat::TranslateGemma(tg), _) => {
                 let source = source.context("source language is required")?;
-                let style = self.config.style(Some(source), target);
+                let style = self.config.style(Some(source), target, contents);
                 tg.frame(source.code, target.code, &style)
             }
             (PromptFormat::Chat { .. }, Some(template)) => {
-                let prompt = self.config.chat_prompt(format, source, target, Frame::TEXT);
+                let prompt = self
+                    .config
+                    .chat_prompt(format, source, target, contents, Frame::TEXT);
                 Frame::split(&template.render(&prompt)?)
             }
             (PromptFormat::Chat { .. }, None) => Err(anyhow!("no chat template")),
@@ -593,15 +603,57 @@ mod tests {
             prompt: String,
         }
         let cases: Vec<Case> = serde_json::from_str(&fixture("rendered_prompts.json")).unwrap();
-        assert!(!cases.is_empty());
+        let mut seen = Vec::new();
         for case in cases {
             let config = example(&format!("{}.toml", case.config));
             let prompter = prompter(config, &fixture(&case.template)).unwrap();
             let language = |code: &str| crate::languages::get_language_from_code(code).unwrap();
+            let contents = Contents::of(&case.text);
+            seen.push((case.config.clone(), contents));
             let frame = prompter
-                .frame(Some(language(&case.source)), language(&case.target), "text")
+                .frame(
+                    Some(language(&case.source)),
+                    language(&case.target),
+                    "text",
+                    contents,
+                )
                 .unwrap();
             assert_eq!(frame.prompt(&case.text), case.prompt, "{}", case.config);
+        }
+        for config in ["translategemma", "gemma4", "qingqiu-mt", "index-translate"] {
+            for contents in Contents::ALL {
+                assert!(seen.contains(&(config.to_owned(), contents)), "{config}");
+            }
+        }
+    }
+
+    /// Models make up what a rule names if the message has nothing like it.
+    #[test]
+    fn example_configs_name_placeholders_and_emojis_only_when_needed() {
+        let language = |code| crate::languages::get_language_from_code(code).unwrap();
+        for (name, template) in [
+            ("translategemma.toml", TEMPLATE.to_owned()),
+            ("gemma4.toml", fixture("gemma4_chat_template.jinja")),
+            ("qingqiu-mt.toml", fixture("qwen35_chat_template.jinja")),
+            (
+                "index-translate.toml",
+                fixture("qwen35_chat_template.jinja"),
+            ),
+        ] {
+            let prompter = prompter(example(name), &template).unwrap();
+            for target in ["en", "de", "uk", "fr"] {
+                for format in ["text", "html"] {
+                    for contents in Contents::ALL {
+                        let frame = prompter
+                            .frame(Some(language("pl")), language(target), format, contents)
+                            .unwrap();
+                        let text = frame.before + &frame.after;
+                        assert_eq!(text.contains("@@"), contents.placeholder, "{name}");
+                        let emoji = text.contains("emoji") || text.contains("表情");
+                        assert_eq!(emoji, contents.emoji, "{name}");
+                    }
+                }
+            }
         }
     }
 
@@ -643,7 +695,12 @@ mod tests {
         let language = |code| crate::languages::get_language_from_code(code).unwrap();
         let frame = |target| {
             prompter
-                .frame(Some(language("en")), language(target), "text")
+                .frame(
+                    Some(language("en")),
+                    language(target),
+                    "text",
+                    Contents::default(),
+                )
                 .unwrap()
         };
         assert!(

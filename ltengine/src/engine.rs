@@ -43,7 +43,7 @@ use crate::markup;
 use crate::metrics::Metrics;
 use crate::prefix_cache::{PrefixCache, StaticPrefix};
 use crate::prompt::{Frame, Prompter};
-use crate::prompt_config::PromptConfig;
+use crate::prompt_config::{Contents, PromptConfig};
 
 /// Give up on GPU fallback after this many load attempts.
 const MAX_LOAD_ATTEMPTS: usize = 24;
@@ -58,7 +58,7 @@ pub struct EngineConfig {
     pub load: LoadConfig,
     /// Prompt texts and style.
     pub prompt: PromptConfig,
-    /// Language pairs to keep the state of the static prompt start for (0 = off).
+    /// Static prompt starts to keep the state of (0 = off).
     pub prefix_cache: usize,
     /// Absolute cap on generated tokens per request.
     pub max_new_tokens: u32,
@@ -1004,8 +1004,10 @@ impl<'m> Worker<'m> {
                 )));
             }
         }
+        // The text itself stays out of the frame, see `Frame`.
+        let contents = Contents::of(&request.text);
         prompt
-            .frame(request.source, request.target, &request.format)
+            .frame(request.source, request.target, &request.format, contents)
             .map_err(EngineError::Internal)
     }
 
@@ -1238,7 +1240,12 @@ mod tests {
         let language = |code| crate::languages::get_language_from_code(code).unwrap();
         let frame = info
             .prompt
-            .frame(Some(language("de")), language("en"), "text")
+            .frame(
+                Some(language("de")),
+                language("en"),
+                "text",
+                Contents::default(),
+            )
             .unwrap();
         let whole = |text: &str| vocab.tokenize(frame.prompt(text).as_bytes(), true, true);
         let plain = |text: &str| tokenize_prompt(&vocab, &info.markers, &frame, text);
@@ -1428,7 +1435,8 @@ mod tests {
         });
     }
 
-    /// Source, target and message; three language pairs, interleaved.
+    /// Source, target and message; three language pairs, interleaved. With a
+    /// config that has conditional parts, two pairs use two prompt variants.
     const MESSAGES: [(&str, &str, &str); 9] = [
         (
             "de",
@@ -1449,7 +1457,7 @@ mod tests {
         ("en", "de", "Who took my umbrella?"),
         ("en", "uk", "The meeting moved to Thursday at 18:30."),
         ("de", "en", "Привіт zusammen, wer kommt mit zum Grillen?"),
-        ("en", "de", "(quiet hours start at ten, please)"),
+        ("en", "de", "(@@1@@ says: quiet hours start at ten, please)"),
         (
             "en",
             "uk",
@@ -1471,6 +1479,30 @@ mod tests {
         };
         let without = with_engine(model, &config, run);
 
+        // What the prompt of each message starts with.
+        let info = describe_model(model, 2048, config.prompt.clone()).unwrap();
+        let prefixes = MESSAGES.map(|(source, target, text)| {
+            let vocab = model.vocab();
+            let language = |code| crate::languages::get_language_from_code(code).unwrap();
+            let frame = info
+                .prompt
+                .frame(
+                    Some(language(source)),
+                    language(target),
+                    "text",
+                    Contents::of(text),
+                )
+                .unwrap();
+            PrefixCache::<()>::new(1)
+                .prefix(&frame, |text| vocab.tokenize(text.as_bytes(), true, true))
+        });
+        let mut distinct: Vec<&StaticPrefix> = Vec::new();
+        for prefix in &prefixes {
+            if !distinct.contains(&&**prefix) {
+                distinct.push(prefix);
+            }
+        }
+
         config.prefix_cache = 2; // fewer than pairs: every state gets dropped again
         let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
         let dropped = with_engine(model, &config, async |engine| {
@@ -1481,13 +1513,13 @@ mod tests {
             outputs
         });
 
-        config.prefix_cache = 3;
+        config.prefix_cache = distinct.len();
         let (first, second, alone, together) = with_engine(model, &config, async |engine| {
             let first = run(engine).await;
             let second = run(engine).await;
             let metrics = &engine.shared.metrics;
-            assert_eq!(load(&metrics.prefix_misses), 3);
-            assert_eq!(load(&metrics.prefix_hits), 15);
+            assert_eq!(load(&metrics.prefix_misses), distinct.len() as u64);
+            assert_eq!(load(&metrics.prefix_hits), 18 - distinct.len() as u64);
             assert_eq!(load(&metrics.prefix_skipped), 0);
             assert!(metrics.prefix_bytes.load(Ordering::Relaxed) > 0);
 
@@ -1517,27 +1549,23 @@ mod tests {
                 assert!(!second[index].contains(word), "{word}: {}", second[index]);
             }
         }
+        // Nor a placeholder that was not there.
+        for ((_, _, text), output) in MESSAGES.iter().zip(&second) {
+            assert!(text.contains("@@") || !output.contains("@@"), "{output}");
+        }
 
         // Without the cache, but with a batch that ends where the static part
         // ends, the same computation runs without any saved state.
         config.prefix_cache = 0;
-        for (pair, (source, target, _)) in MESSAGES.into_iter().enumerate().take(3) {
-            let vocab = model.vocab();
-            let info = describe_model(model, 2048, config.prompt.clone()).unwrap();
-            let language = |code| crate::languages::get_language_from_code(code).unwrap();
-            let frame = info
-                .prompt
-                .frame(Some(language(source)), language(target), "text")
-                .unwrap();
-            let prefix = PrefixCache::<()>::new(1)
-                .prefix(&frame, |text| vocab.tokenize(text.as_bytes(), true, true));
+        for prefix in &distinct {
             config.load.batch_size = u32::try_from(prefix.tokens().len()).unwrap();
             config.load.ubatch_size = Some(config.load.batch_size);
             with_engine(model, &config, async |engine| {
-                for index in [pair, pair + 3, pair + 6] {
-                    let (source, target, text) = MESSAGES[index];
-                    let output = translate(engine, source, target, text).await;
-                    assert_eq!(output, first[index]);
+                for (index, (source, target, text)) in MESSAGES.into_iter().enumerate() {
+                    if *prefixes[index] == **prefix {
+                        let output = translate(engine, source, target, text).await;
+                        assert_eq!(output, first[index]);
+                    }
                 }
             });
         }
@@ -1545,7 +1573,11 @@ mod tests {
         // Decoding the prompt in one step may round differently, so this is a
         // report and not a requirement.
         let differing = without.iter().zip(&first).filter(|(a, b)| a != b);
-        eprintln!("cache off / on: {} of 9 differ", differing.clone().count());
+        let sizes: Vec<usize> = distinct.iter().map(|p| p.tokens().len()).collect();
+        eprintln!(
+            "prompt starts of {sizes:?} tokens; cache off / on: {} of 9 differ",
+            differing.clone().count()
+        );
         for (off, on) in differing {
             eprintln!("off: {off}\non:  {on}");
         }

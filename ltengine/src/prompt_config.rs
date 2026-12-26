@@ -5,6 +5,12 @@
 //! so a typo stops the engine at startup instead of reaching the model.
 //! Placeholders are filled in one pass: nothing inside a filled value is
 //! looked at again.
+//!
+//! A style can have parts that only some messages need, for example the rule
+//! to keep emojis. Models tend to invent what such a rule names, so messages
+//! without it must not see the rule. The texts are still chosen from a fixed
+//! set: they depend on the languages, the format and [`Contents`], never on
+//! the message itself.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -30,6 +36,69 @@ const UNKNOWN_CODE: &str = "und";
 const NAME_UNKNOWN: &str = "unknown";
 /// Key of `[style.target]` for languages without an entry of their own.
 const TARGET_DEFAULT: &str = "default";
+
+/// What a message contains that a style can have a rule for. These two bits
+/// are all that a prompt text learns about a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Contents {
+    /// A token like `@@1@@`.
+    pub placeholder: bool,
+    pub emoji: bool,
+}
+
+impl Contents {
+    /// Every variant of a prompt.
+    pub const ALL: [Contents; 4] = [
+        Contents {
+            placeholder: false,
+            emoji: false,
+        },
+        Contents {
+            placeholder: true,
+            emoji: false,
+        },
+        Contents {
+            placeholder: false,
+            emoji: true,
+        },
+        Contents {
+            placeholder: true,
+            emoji: true,
+        },
+    ];
+
+    pub fn of(message: &str) -> Self {
+        Contents {
+            placeholder: has_placeholder(message),
+            emoji: message.chars().any(is_emoji),
+        }
+    }
+}
+
+/// Finds `@@`, ASCII digits, `@@`.
+fn has_placeholder(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (0..bytes.len()).any(|at| {
+        bytes[at..].strip_prefix(b"@@").is_some_and(|rest| {
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && rest[digits..].starts_with(b"@@")
+        })
+    })
+}
+
+/// Whole blocks instead of the exact Unicode property, so a few symbols that
+/// are no emojis, like ✓, count as well. Text symbols like © and ™ do not,
+/// unless the message asks for their emoji form.
+fn is_emoji(c: char) -> bool {
+    matches!(c,
+        '\u{FE0F}'                   // "show the character before this as an emoji": ©️ ℹ️ 1️⃣
+        | '\u{231A}'..='\u{231B}'    // ⌚ ⌛
+        | '\u{23E9}'..='\u{23FA}'    // ⏩ ⏰ ⏳
+        | '\u{2600}'..='\u{27BF}'    // symbols and dingbats: ☀ ☕ ✅ ❤
+        | '\u{2B00}'..='\u{2BFF}'    // ⬆ ⭐
+        | '\u{1F000}'..='\u{1FAFF}'  // pictographs, faces, skin tones, regional indicators (flags)
+    )
+}
 
 /// Which prompt to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -57,6 +126,8 @@ struct File {
 #[serde(deny_unknown_fields, default)]
 struct StyleTable {
     all: Option<String>,
+    if_placeholder: Option<String>,
+    if_emoji: Option<String>,
     target: HashMap<String, String>,
 }
 
@@ -87,6 +158,8 @@ enum Slot {
     TargetCode,
     Style,
     Rule,
+    IfPlaceholder,
+    IfEmoji,
     Text,
 }
 
@@ -106,6 +179,8 @@ impl Slot {
             Slot::TargetCode => "target_code",
             Slot::Style => "style",
             Slot::Rule => "rule",
+            Slot::IfPlaceholder => "if_placeholder",
+            Slot::IfEmoji => "if_emoji",
             Slot::Text => "text",
         }
     }
@@ -175,12 +250,16 @@ impl Template {
     }
 
     /// Fill the placeholders. An empty value also takes the space in front
-    /// of it away.
+    /// of it away, except for the conditional parts, which are used exactly
+    /// as written.
     fn fill<'v>(&self, value: impl Fn(Slot) -> &'v str) -> String {
         let mut out = String::new();
         for part in &self.0 {
             match part {
                 Part::Literal(text) => out.push_str(text),
+                Part::Slot(slot @ (Slot::IfPlaceholder | Slot::IfEmoji)) => {
+                    out.push_str(value(*slot));
+                }
                 Part::Slot(slot) => match value(*slot) {
                     "" if out.ends_with(' ') => {
                         out.pop();
@@ -197,6 +276,8 @@ impl Template {
 #[derive(Debug, Clone, Default)]
 struct Style {
     all: Option<Template>,
+    if_placeholder: Option<Template>,
+    if_emoji: Option<Template>,
     target: HashMap<&'static str, Template>,
     default: Option<Template>,
 }
@@ -315,8 +396,21 @@ impl PromptConfig {
     }
 
     /// The style instruction for one translation, possibly empty.
-    pub fn style(&self, source: Option<&Language>, target: &Language) -> String {
+    pub fn style(
+        &self,
+        source: Option<&Language>,
+        target: &Language,
+        contents: Contents,
+    ) -> String {
         let languages = |slot| self.language_slot(slot, source, target);
+        let part = |wanted: bool, text: &Option<Template>| {
+            text.as_ref()
+                .filter(|_| wanted)
+                .map(|text| text.fill(languages))
+                .unwrap_or_default()
+        };
+        let if_placeholder = part(contents.placeholder, &self.style.if_placeholder);
+        let if_emoji = part(contents.emoji, &self.style.if_emoji);
         let rule = self
             .style
             .target
@@ -329,6 +423,8 @@ impl PromptConfig {
         };
         let mut style = all.fill(|slot| match slot {
             Slot::Rule => rule.trim(),
+            Slot::IfPlaceholder => &if_placeholder,
+            Slot::IfEmoji => &if_emoji,
             other => languages(other),
         });
         if !all.uses(Slot::Rule) && !rule.trim().is_empty() {
@@ -343,6 +439,7 @@ impl PromptConfig {
         format: &str,
         source: Option<&Language>,
         target: &Language,
+        contents: Contents,
         text: &str,
     ) -> ChatPrompt {
         let texts = if format == "html" {
@@ -350,7 +447,7 @@ impl PromptConfig {
         } else {
             &self.text
         };
-        let style = self.style(source, target);
+        let style = self.style(source, target, contents);
         let value = |slot| match slot {
             Slot::Style => style.as_str(),
             Slot::Text => text,
@@ -379,7 +476,7 @@ impl PromptConfig {
             Slot::Target => name(target),
             Slot::SourceCode => source.map_or(UNKNOWN_CODE, |l| l.code),
             Slot::TargetCode => target.code,
-            Slot::Style | Slot::Rule | Slot::Text => "",
+            Slot::Style | Slot::Rule | Slot::IfPlaceholder | Slot::IfEmoji | Slot::Text => "",
         }
     }
 }
@@ -389,8 +486,30 @@ impl Style {
         let mut style = Style::default();
         if let Some(all) = &table.all {
             ensure!(!all.trim().is_empty(), "style.all is empty");
-            style.all = Some(Template::parse("style.all", all, &[Slot::Rule])?);
+            let slots = [Slot::Rule, Slot::IfPlaceholder, Slot::IfEmoji];
+            style.all = Some(Template::parse("style.all", all, &slots)?);
         }
+        let part = |slot: Slot, text: &Option<String>| -> Result<Option<Template>> {
+            let name = slot.name();
+            let used = style.all.as_ref().is_some_and(|all| all.uses(slot));
+            let Some(text) = text else {
+                ensure!(
+                    !used,
+                    "style.all contains {{{name}}}, but style.{name} is not set"
+                );
+                return Ok(None);
+            };
+            ensure!(!text.trim().is_empty(), "style.{name} is empty");
+            ensure!(
+                used,
+                "style.{name} is set, but style.all does not contain {{{name}}}"
+            );
+            Template::parse(&format!("style.{name}"), text, &[]).map(Some)
+        };
+        let if_placeholder = part(Slot::IfPlaceholder, &table.if_placeholder)?;
+        let if_emoji = part(Slot::IfEmoji, &table.if_emoji)?;
+        style.if_placeholder = if_placeholder;
+        style.if_emoji = if_emoji;
         for (code, rule) in &table.target {
             let key = format!("style.target.{code}");
             ensure!(!rule.trim().is_empty(), "{key} is empty");
@@ -471,24 +590,40 @@ mod tests {
     #[test]
     fn default_texts_are_the_built_in_ones() {
         let config = PromptConfig::default();
-        let prompt = config.chat_prompt("text", Some(lang("de")), lang("en"), "Hallo {source}");
+        let prompt = config.chat_prompt(
+            "text",
+            Some(lang("de")),
+            lang("en"),
+            Contents::default(),
+            "Hallo {source}",
+        );
         assert_eq!(prompt.system, SYSTEM);
         assert_eq!(
             prompt.user,
             "Translate the text below from German to English.\n\nGerman: Hallo {source}\n\nEnglish:\n"
         );
-        let prompt = config.chat_prompt("html", None, lang("en"), "<b>Hallo</b>");
+        let prompt = config.chat_prompt(
+            "html",
+            None,
+            lang("en"),
+            Contents::default(),
+            "<b>Hallo</b>",
+        );
         assert_eq!(prompt.system, SYSTEM_HTML);
         assert_eq!(
             prompt.user,
             "Translate the text below to English.\n\nText: <b>Hallo</b>\n\nEnglish:\n"
         );
-        assert_eq!(config.style(None, lang("de")), "");
+        assert_eq!(config.style(None, lang("de"), Contents::default()), "");
         assert_eq!(
-            PromptConfig::parse("")
-                .unwrap()
-                .chat_prompt("text", None, lang("de"), "x"),
-            config.chat_prompt("text", None, lang("de"), "x")
+            PromptConfig::parse("").unwrap().chat_prompt(
+                "text",
+                None,
+                lang("de"),
+                Contents::default(),
+                "x"
+            ),
+            config.chat_prompt("text", None, lang("de"), Contents::default(), "x")
         );
     }
 
@@ -499,12 +634,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            config.style(Some(lang("en")), lang("de")),
+            config.style(Some(lang("en")), lang("de"), Contents::default()),
             "Informal chat. Say \"du\" in German."
         );
-        assert_eq!(config.style(Some(lang("de")), lang("en")), "Informal chat.");
+        assert_eq!(
+            config.style(Some(lang("de")), lang("en"), Contents::default()),
+            "Informal chat."
+        );
         // Without a place of its own, the style follows the built-in system text.
-        let prompt = config.chat_prompt("text", Some(lang("de")), lang("en"), "x");
+        let prompt = config.chat_prompt(
+            "text",
+            Some(lang("de")),
+            lang("en"),
+            Contents::default(),
+            "x",
+        );
         assert_eq!(prompt.system, format!("{SYSTEM} Informal chat."));
 
         let config = PromptConfig::parse(
@@ -513,13 +657,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            config.style(None, lang("fr")),
+            config.style(None, lang("fr"), Contents::default()),
             "Informal chat: casual, nothing added."
         );
         assert_eq!(
-            config.style(None, lang("pt-BR")),
+            config.style(None, lang("pt-BR"), Contents::default()),
             "Informal chat: use você, nothing added."
         );
+    }
+
+    #[test]
+    fn contents_of_a_message() {
+        for (text, placeholder) in [
+            ("@@1@@ Hallo", true),
+            ("frag @@12@@", true),
+            ("@@@3@@", true),
+            ("@@@@4@@", true),
+            ("", false),
+            ("@@", false),
+            ("@@@@", false),
+            ("@@1@", false),
+            ("@@a@@ @1@ @@1 @@", false),
+            ("@@\u{0661}@@", false), // not an ASCII digit
+        ] {
+            assert_eq!(Contents::of(text).placeholder, placeholder, "{text}");
+        }
+        for (text, emoji) in [
+            ("super 😅", true),
+            ("👍🏽", true),
+            ("🇺🇦", true),
+            ("👨‍👩‍👧", true),
+            ("ok ✅ ☕ ❤ ⭐ ⏰", true),
+            ("1️⃣ ©️ ℹ️", true),
+            ("", false),
+            ("Größe: 5 € (ca. 20 %) – „ja“ …", false),
+            ("Привіт, їжа! :-) <3 #1 *", false),
+            ("© ™ ® ° → ½ ℹ", false),
+        ] {
+            assert_eq!(Contents::of(text).emoji, emoji, "{text}");
+        }
+    }
+
+    #[test]
+    fn conditional_parts_are_there_only_when_needed() {
+        let config = PromptConfig::parse(
+            "[style]\nall = \"Casual{if_placeholder}{if_emoji}: {rule}.\"\n\
+             if_placeholder = \", keep @@1@@ in {target}\"\nif_emoji = \" , emojis \"\n\
+             [style.target]\ndefault = \"x\"\n",
+        )
+        .unwrap();
+        let style = |message| config.style(None, lang("de"), Contents::of(message));
+        assert_eq!(style("Hallo"), "Casual: x.");
+        assert_eq!(style("@@7@@"), "Casual, keep @@1@@ in German: x.");
+        assert_eq!(style("😅"), "Casual , emojis : x.");
+        assert_eq!(
+            style("@@7@@ 😅"),
+            "Casual, keep @@1@@ in German , emojis : x."
+        );
+        // As written: a space in front of an absent part stays.
+        let config =
+            PromptConfig::parse("[style]\nall = \"a {if_emoji}b\"\nif_emoji = \"-\"").unwrap();
+        assert_eq!(config.style(None, lang("de"), Contents::default()), "a b");
     }
 
     #[test]
@@ -530,7 +728,7 @@ mod tests {
         .unwrap();
         let system = |target| {
             config
-                .chat_prompt("text", None, lang(target), "x")
+                .chat_prompt("text", None, lang(target), Contents::default(), "x")
                 .system
                 .clone()
         };
@@ -547,14 +745,20 @@ mod tests {
         .unwrap();
         let user = |source: Option<&str>, target| {
             config
-                .chat_prompt("text", source.map(lang), lang(target), "x")
+                .chat_prompt(
+                    "text",
+                    source.map(lang),
+                    lang(target),
+                    Contents::default(),
+                    "x",
+                )
                 .user
         };
         assert_eq!(user(Some("de"), "en"), "德语(de)->English(en): x");
         assert_eq!(user(None, "de"), "原文(und)->德语(de): x");
         assert_eq!(
             config
-                .chat_prompt("text", None, lang("de"), "x")
+                .chat_prompt("text", None, lang("de"), Contents::default(), "x")
                 .system
                 .as_str(),
             ""
@@ -567,7 +771,7 @@ mod tests {
             "[chat]\nsystem = \"S\"\nuser = \"U {text}\"\nsystem_html = \"SH\"\n",
         )
         .unwrap();
-        let prompt = config.chat_prompt("html", None, lang("de"), "x");
+        let prompt = config.chat_prompt("html", None, lang("de"), Contents::default(), "x");
         assert_eq!(
             (prompt.system.as_str(), prompt.user.as_str()),
             ("SH", "U x")
@@ -578,7 +782,7 @@ mod tests {
     fn values_are_not_filled_twice() {
         let config = PromptConfig::parse("[chat]\nuser = \"{target}: {text}\"\n").unwrap();
         let text = "{target} {style} {text} {nope} { }";
-        let prompt = config.chat_prompt("text", None, lang("de"), text);
+        let prompt = config.chat_prompt("text", None, lang("de"), Contents::default(), text);
         assert_eq!(prompt.user, format!("German: {text}"));
     }
 
@@ -595,6 +799,30 @@ mod tests {
         assert!(error("[names]\nxx = \"a\"").contains("unknown language code"));
         assert!(error("profile = \"gemma\"").contains("unknown variant"));
         assert!(error("tone = \"nice\"").contains("unknown field"));
+        // A conditional part needs its text and its place, in style.all only.
+        for name in ["if_placeholder", "if_emoji"] {
+            let all = format!("[style]\nall = \"a{{{name}}}\"\n");
+            assert!(PromptConfig::parse(&format!("{all}{name} = \"b\"")).is_ok());
+            assert!(error(&all).contains(&format!("style.{name} is not set")));
+            assert!(error(&format!("{all}{name} = \" \"")).contains("is empty"));
+            assert!(
+                error(&format!("{all}{name} = \"{{text}}\""))
+                    .contains("unknown placeholder {text}")
+            );
+            for style in ["", "all = \"a\"\n"] {
+                assert!(
+                    error(&format!("[style]\n{style}{name} = \"b\""))
+                        .contains(&format!("does not contain {{{name}}}"))
+                );
+            }
+            for elsewhere in [
+                format!("[style.target]\nde = \"{{{name}}}\""),
+                format!("[chat]\nsystem = \"{{{name}}}\""),
+                format!("[chat]\nuser = \"{{text}} {{{name}}}\""),
+            ] {
+                assert!(error(&elsewhere).contains(&format!("unknown placeholder {{{name}}}")));
+            }
+        }
         // Braces that hold no word are ordinary text.
         assert!(PromptConfig::parse("[chat]\nuser = \"{ } {a-b} { {text}\"").is_ok());
     }
