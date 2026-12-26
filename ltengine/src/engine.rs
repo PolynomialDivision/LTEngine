@@ -165,7 +165,10 @@ pub struct ModelFacts {
     pub layers: u32,
     pub gpu_layers: u32,
     pub vram_used_mib: Option<usize>,
-    pub load_seconds: f32,
+    pub load_seconds: f64,
+    pub threads: u32,
+    pub batch_size: u32,
+    pub ubatch_size: u32,
 }
 
 /// Read-only facts about the loaded model.
@@ -423,7 +426,10 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
                         )?;
                         info.facts.layers = n_layer + 1;
                         info.facts.gpu_layers = if plan.use_gpu { on_gpu } else { 0 };
-                        info.facts.load_seconds = started.elapsed().as_secs_f32();
+                        info.facts.load_seconds = started.elapsed().as_secs_f64().round();
+                        info.facts.threads = plan.threads;
+                        info.facts.batch_size = plan.n_batch;
+                        info.facts.ubatch_size = plan.n_ubatch;
                         info.facts.vram_used_mib = log_ready(
                             backend,
                             &plan,

@@ -165,7 +165,7 @@ impl Args {
         serde_json::json!({
             "prompt_config": self.prompt_config,
             "cpu": self.cpu,
-            "gpu_layers": format!("{:?}", self.gpu_layers),
+            "gpu_layers": format!("{:?}", self.gpu_layers).to_lowercase(),
             "vram_margin": self.vram_margin,
             "ctx_size": self.ctx_size,
             "batch_size": self.batch_size,
