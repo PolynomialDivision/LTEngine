@@ -57,6 +57,7 @@ LTEngine supports any GGUF language model supported by [llama.cpp](https://githu
 | `translategemma-4b`    | TranslateGemma 4B, Q5_K_M (2.7 GB)  | ~3.2 GB    | **Default.** Fits fully on a 4 GB GPU            |
 | `translategemma-4b-q4` | TranslateGemma 4B, Q4_K_M (2.4 GB)  | ~2.9 GB    | For 4 GB GPUs shared with other workloads        |
 | `translategemma-12b`   | TranslateGemma 12B, Q4_K_M (7.0 GB) | ~8 GB      | Best quality. Runs on a 4 GB GPU with partial offload (see below) |
+| `gemma4-12b`           | Gemma 4 12B, Q4_K_M (7.7 GB)        |            | Chat model. Use it with `prompts/gemma4.toml` (see [Prompts](#prompts-and-style)) |
 | `gemma3-1b` … `gemma3-27b`, `gemma4-e4b` | Gemma chat models  |            | Generic translation prompt                       |
 
 GPU memory figures are estimates (weights + KV cache + compute buffers at the default 4096-token context); the startup log reports the real usage.
@@ -78,6 +79,34 @@ Notes:
  * `format: "html"` is translated as Markdown and converted back, since TranslateGemma preserves Markdown but not HTML tags.
  * Decoding is greedy (deterministic). Output is capped at `3 × input tokens + 32` (at most `--max-new-tokens`), so a short message can't generate runaway text.
 
+### Prompts and style
+
+Without further options TranslateGemma gets Google's prompt, and every other model a generic translation instruction. `--prompt-config` points to a TOML file that changes this, for example to make translations informal:
+
+```toml
+profile = "auto"            # or "translategemma", "chat"
+
+[style]
+all = "This is an informal chat: {rule}. Copy tokens like @@1@@ and all emojis unchanged."
+
+[style.target]              # {rule}, by target language
+default = "keep the casual tone"
+de = 'address one person with "du", never with "Sie"'
+
+[chat]                      # chat models only
+system = "Translate from {source} into {target}. {style} Output only the translation."
+user = "{text}"
+```
+
+[`prompts/`](prompts) has ready-made files for TranslateGemma, Gemma 4, Qingqiu-MT and Index-Translate (in the Docker image: `/usr/local/share/ltengine/prompts`). To switch models, change `LTENGINE_MODEL` (or `LTENGINE_MODEL_FILE`) and `LTENGINE_PROMPT_CONFIG` together; to go back, restore both.
+
+ * **TranslateGemma** keeps its own prompt. The style becomes one more sentence of it; `[chat]` and `[names]` do not apply.
+ * **Chat models** get `system` and `user` through the chat template in the GGUF, with reasoning switched off (`thinking = true` leaves it on). `system = ""` sends no system message. If the template has no system role, both texts go into the user message. If it cannot be rendered at all, LTEngine uses llama.cpp's built-in version of it. The log names the one in use. Earlier versions always sent one user message, so chat models with a system role may word some translations differently than before.
+ * Placeholders are `{source}`, `{target}`, `{source_code}`, `{target_code}`, `{style}`, and `{text}` exactly once in `user`. `system_html` and `user_html` replace the two texts for `format: "html"`. `[names]` overrides language names.
+ * Mistakes in the file stop LTEngine at startup.
+
+A message is only ever text to the model: templates and placeholders are not applied to it, and control tokens in it (`<end_of_turn>`, `<|im_start|>`, …) are passed on as plain characters. A reasoning block in the output is removed.
+
 ## GPU memory and performance
 
 LTEngine is tuned so that if startup succeeds, requests cannot run out of GPU memory:
@@ -89,10 +118,13 @@ LTEngine is tuned so that if startup succeeds, requests cannot run out of GPU me
  * **Serialized inference.** By default one translation runs at a time; up to `--queue-size` requests wait. Beyond that, or after `--queue-timeout` seconds of waiting, requests get `503 Server busy`. If a client disconnects, its translation is cancelled.
  * **Optional batching.** `--parallel 2` generates two waiting translations together, one token each per step. Each keeps the full `--ctx-size` and gets the same text as alone, but the KV cache is allocated once per translation. It pays off when much of the model runs on the CPU: with `translategemma-12b` CPU only, two together gave 1.8 times the tokens per second of one.
 
+ * **Optional prompt reuse.** See [below](#reusing-the-prompt-start).
+
 | Option (env)                                 | Default | Description                                          |
 | -------------------------------------------- | ------- | ---------------------------------------------------- |
 | `--model` (`LTENGINE_MODEL`)                  | `translategemma-4b` | Model to download                        |
 | `--model-file` (`LTENGINE_MODEL_FILE`)        |         | Local GGUF file                                      |
+| `--prompt-config` (`LTENGINE_PROMPT_CONFIG`)  |         | TOML file with prompt and style                      |
 | `--gpu-layers` (`LTENGINE_GPU_LAYERS`)        | `auto`  | `auto`, `all` or a number                            |
 | `--vram-margin` (`LTENGINE_VRAM_MARGIN`)      | 512/1024 | MiB of VRAM to leave free                           |
 | `--ctx-size` (`LTENGINE_CTX_SIZE`)            | 4096    | Tokens for prompt + translation                      |
@@ -102,6 +134,7 @@ LTEngine is tuned so that if startup succeeds, requests cannot run out of GPU me
 | `--flash-attn` (`LTENGINE_FLASH_ATTN`)        | `auto`  | `auto`, `on`, `off`                                  |
 | `--max-new-tokens` (`LTENGINE_MAX_NEW_TOKENS`)| 2048    | Hard cap on generated tokens                         |
 | `--parallel` (`LTENGINE_PARALLEL`)            | 1       | Translations generated together (KV cache × n)       |
+| `--prefix-cache` (`LTENGINE_PREFIX_CACHE`)    | 0       | Language pairs whose prompt start is kept (costs RAM) |
 | `--queue-size` (`LTENGINE_QUEUE_SIZE`)        | 16      | Waiting requests before `503`                        |
 | `--queue-timeout` (`LTENGINE_QUEUE_TIMEOUT`)  | 60      | Seconds a request may wait                           |
 | `--cache-size` (`LTENGINE_CACHE_SIZE`)        | 0       | In-memory LRU of translations (keeps text in RAM)    |
@@ -109,6 +142,16 @@ LTEngine is tuned so that if startup succeeds, requests cannot run out of GPU me
 | `--api-key` (`LTENGINE_API_KEY`)              |         | Require an API key                                   |
 | `--cpu` / `--allow-cpu-fallback`              | off     | CPU only / allow CPU if no GPU                       |
 | `-v` (`LTENGINE_VERBOSE`), `RUST_LOG`         | `info`  | Logging (`-v` includes llama.cpp logs)               |
+
+### Reusing the prompt start
+
+For a short message most of the prompt is instructions, and they are the same for all messages of a language pair. `--prefix-cache 6` keeps the model state after these instructions for the six most recently used pairs. The next message of a pair starts from there.
+
+Only the static part is ever kept. The state is computed from the template text alone, in an empty sequence, before any token of a message is decoded; a sequence that has seen a message is never saved. If a prompt does not start with exactly these tokens, it is computed in full. Whether a prompt start was restored or computed makes no difference to the translation. Turning the cache on does change some translations, though: it splits the computation of the prompt in two, which rounds differently, and where two wordings are almost equally likely the model may pick the other one. With two 12B models that affected 4 and 7 of 28 test translations.
+
+ * **Memory:** with a 12B Gemma, one state takes 0.35 to 0.4 MB per token of the instructions, 25 to 30 MB for the prompts of TranslateGemma and `prompts/gemma4.toml`. It lives in RAM, also when the model is on the GPU. `--kv-cache-type q8_0` about halves it. The log shows the size of every new state.
+ * **How many:** one per source and target language. Models with different texts for HTML need another one for each pair used with HTML.
+ * **What is gained** depends on the prompt: everything before the message is reused, nothing after it. `prompts/index-translate.toml` puts its rules after the message, so there is little to reuse.
 
 ### Larger models on a small GPU
 
@@ -160,13 +203,36 @@ engine ready in ...s
 
 Per request, LTEngine logs languages, token counts and queue/inference/total time. It never logs message text.
 
+## Benchmark
+
+`ltengine bench` translates a test set with the same options as the server, without opening a port:
+
+```bash
+LTENGINE_MODEL_FILE=/models/model.gguf LTENGINE_PARALLEL=2 \
+  ltengine bench --testset testset.jsonl --out results --label my-run
+```
+
+The test set has one JSON object per line; `refs` and `tags` are optional and copied to the results:
+
+```json
+{"id": "1", "src": "en", "text": "Who has the key?", "refs": {"de": "Wer hat den Schlüssel?"}, "tags": ["question"]}
+```
+
+Every message is translated into the other `--languages` (default `de,en,uk`), all targets at once (`--mode pair`) or one by one (`--mode single`). `results/my-run.jsonl` gets one line per translation with the output, times, token counts and what the prefix cache did. `results/my-run.summary.json` has the mean, median and 90th percentile, tokens per second, GPU layers, VRAM, peak memory, the settings and the llama.cpp version. `--repeat` runs the set several times and counts outputs that changed.
+
+Options of the engine go before `bench` or into the environment. Stop a server on the same GPU first, or both compete for its memory.
+
+## llama.cpp version
+
+LTEngine builds llama.cpp v1.1.1 through [llama-cpp-rs](https://github.com/utilityai/llama-cpp-rs), pinned to a commit of that repository because the last release on crates.io is older than fixes Gemma 4 needs. Cargo downloads it; a checkout with submodules is not required.
+
 ## API
 
 LibreTranslate-compatible: `POST /translate`, `POST /detect`, `GET /languages`, `GET /frontend/settings`. Additionally:
 
  * `GET /health`: liveness (the process is up; reports `loading`/`ready`/`failed`)
  * `GET /health/ready`: `200` once the model is loaded, `503` before. Used by the Docker health check (`ltengine --healthcheck`)
- * `GET /metrics`: Prometheus metrics (requests, errors, busy rejections, cancellations, tokens, queue/inference/request latency histograms, queue depth, model loaded)
+ * `GET /metrics`: Prometheus metrics (requests, errors, busy rejections, cancellations, tokens, prompt and generation time, prefix cache use, queue/inference/request latency histograms, queue depth, model loaded)
 
 Errors: `400` invalid request or language, `422` the model produced an empty or over-long translation (deterministic, so don't retry), `503` loading or busy (retry later).
 
