@@ -30,14 +30,16 @@ use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::vocab::LlamaVocab;
+use serde::Serialize;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
 use crate::chat_template::SpecialTokens;
-use crate::formatting::clean_model_output;
+use crate::formatting::{clean_model_output, match_source_style};
 use crate::languages::Language;
 use crate::loader::{self, GpuLayers, LoadConfig};
 use crate::markers::Markers;
+use crate::markup;
 use crate::metrics::Metrics;
 use crate::prefix_cache::{PrefixCache, StaticPrefix};
 use crate::prompt::{Frame, Prompter};
@@ -129,18 +131,47 @@ pub struct Request {
 }
 
 /// A completed translation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Output {
     pub text: String,
     pub input_tokens: usize,
     pub output_tokens: usize,
     pub queue_time: Duration,
     pub inference_time: Duration,
+    pub prefix: PrefixUse,
+}
+
+/// What the prefix cache did for a translation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrefixUse {
+    #[default]
+    Off,
+    Hit,
+    Miss,
+    Skipped,
+}
+
+/// The model file and how it was loaded.
+#[derive(Debug, Default, Serialize)]
+pub struct ModelFacts {
+    pub name: String,
+    pub architecture: String,
+    pub quantization: String,
+    pub parameters: u64,
+    pub size_bytes: u64,
+    pub prompt_format: &'static str,
+    /// Including the output layer.
+    pub layers: u32,
+    pub gpu_layers: u32,
+    pub vram_used_mib: Option<usize>,
+    pub load_seconds: f32,
 }
 
 /// Read-only facts about the loaded model.
 #[derive(Debug)]
 pub struct ModelInfo {
+    pub facts: ModelFacts,
     pub prompt: Prompter,
     /// Strings a message must not turn into control tokens.
     markers: Markers,
@@ -256,6 +287,38 @@ impl Engine {
         }
     }
 
+    /// Translate a text the way the API returns it: HTML goes through
+    /// Markdown if the model needs that, plain text follows the style of the
+    /// source.
+    pub async fn translate_text(
+        &self,
+        q: &str,
+        source: Option<&'static Language>,
+        target: &'static Language,
+        format: &str,
+    ) -> Result<Output, EngineError> {
+        let as_markdown = format == "html" && self.model()?.prompt.translates_html_as_markdown();
+        let text = if as_markdown {
+            markup::html_to_markdown(q)
+        } else {
+            q.to_owned()
+        };
+        let mut output = self
+            .translate(Request {
+                source,
+                target,
+                format: format.to_owned(),
+                text,
+            })
+            .await?;
+        if format == "text" {
+            output.text = match_source_style(q, &output.text);
+        } else if as_markdown {
+            output.text = markup::markdown_to_html(&output.text, q);
+        }
+        Ok(output)
+    }
+
     /// Queue a translation and wait for the result. Dropping the returned
     /// future cancels the job.
     pub async fn translate(&self, request: Request) -> Result<Output, EngineError> {
@@ -289,6 +352,19 @@ impl Engine {
         guard.0 = None;
         result
     }
+}
+
+/// Version and commit of the llama.cpp in this build.
+pub fn llama_cpp_version() -> String {
+    // SAFETY: both return a pointer to a static, nul-terminated string.
+    let [version, commit] = unsafe {
+        [
+            llama_cpp_sys_2::llama_version(),
+            llama_cpp_sys_2::ggml_commit(),
+        ]
+        .map(|text| std::ffi::CStr::from_ptr(text).to_string_lossy())
+    };
+    format!("{version} ({commit})")
 }
 
 /// The llama.cpp backend, which a process can only initialise once.
@@ -340,12 +416,15 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
                     .map_or(n_layer + 1, |n| n.min(n_layer + 1));
                 match loader::create_context(backend, &model, &config.load, &plan) {
                     Ok(ctx) => {
-                        let info = describe_model(
+                        let mut info = describe_model(
                             &model,
                             ctx.n_ctx() / config.load.parallel,
                             config.prompt.clone(),
                         )?;
-                        log_ready(
+                        info.facts.layers = n_layer + 1;
+                        info.facts.gpu_layers = if plan.use_gpu { on_gpu } else { 0 };
+                        info.facts.load_seconds = started.elapsed().as_secs_f32();
+                        info.facts.vram_used_mib = log_ready(
                             backend,
                             &plan,
                             n_layer,
@@ -354,6 +433,7 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
                             vram_before,
                             started.elapsed(),
                         );
+                        let info = Arc::new(info);
                         shared.metrics.model_loaded.store(true, Ordering::Relaxed);
                         shared.set_status(Status::Ready(info.clone()));
                         let worker = Worker::new(&model, ctx, info, config, &shared.metrics);
@@ -393,7 +473,7 @@ fn describe_model(
     model: &LlamaModel,
     n_ctx: u32,
     config: PromptConfig,
-) -> anyhow::Result<Arc<ModelInfo>> {
+) -> anyhow::Result<ModelInfo> {
     let meta = |key: &str| model.meta_val_str(key).ok();
     let architecture = meta("general.architecture");
     let chat_template = model.chat_template(None).ok();
@@ -413,17 +493,26 @@ fn describe_model(
         legacy,
     )?;
 
-    info!(
-        name = meta("general.name").unwrap_or_default(),
-        architecture = architecture.unwrap_or_default(),
-        quantization = meta("general.file_type")
+    let facts = ModelFacts {
+        name: meta("general.name").unwrap_or_default(),
+        architecture: architecture.unwrap_or_default(),
+        quantization: meta("general.file_type")
             .map(|t| loader::file_type_name(&t))
             .unwrap_or_default(),
-        params_b = format!("{:.2}", model.n_params() as f64 / 1e9),
-        size_mib = model.size() / (1024 * 1024),
+        parameters: model.n_params(),
+        size_bytes: model.size(),
+        prompt_format: prompt.name(),
+        ..ModelFacts::default()
+    };
+    info!(
+        name = facts.name,
+        architecture = facts.architecture,
+        quantization = facts.quantization,
+        params_b = format!("{:.2}", facts.parameters as f64 / 1e9),
+        size_mib = facts.size_bytes / (1024 * 1024),
         layers = model.n_layer(),
         n_ctx_train = model.n_ctx_train(),
-        prompt_format = prompt.name(),
+        prompt_format = facts.prompt_format,
         "model loaded"
     );
     if prompt.needs_source() {
@@ -432,11 +521,12 @@ fn describe_model(
         );
     }
 
-    Ok(Arc::new(ModelInfo {
+    Ok(ModelInfo {
+        facts,
         prompt,
         markers,
         n_ctx,
-    }))
+    })
 }
 
 fn special_tokens(model: &LlamaModel) -> SpecialTokens {
@@ -456,6 +546,7 @@ fn special_tokens(model: &LlamaModel) -> SpecialTokens {
     }
 }
 
+/// Returns the VRAM in MiB that the model takes.
 fn log_ready(
     backend: &LlamaBackend,
     plan: &loader::Plan,
@@ -464,7 +555,8 @@ fn log_ready(
     cpu_overrides: usize,
     vram_before: Option<(usize, usize)>,
     elapsed: Duration,
-) {
+) -> Option<usize> {
+    let mut vram_used = None;
     let total_layers = n_layer + 1; // + output layer
     if plan.use_gpu {
         if on_gpu >= total_layers && cpu_overrides == 0 {
@@ -483,15 +575,15 @@ fn log_ready(
         if let (Some((free_before, _)), Some((free_after, total))) =
             (vram_before, loader::vram_mib(backend))
         {
-            info!(
-                "VRAM: {} MiB used by LTEngine, {free_after} MiB of {total} MiB free",
-                free_before.saturating_sub(free_after)
-            );
+            let used = free_before.saturating_sub(free_after);
+            info!("VRAM: {used} MiB used by LTEngine, {free_after} MiB of {total} MiB free");
+            vram_used = Some(used);
         }
     } else {
         info!("running on the CPU");
     }
     info!("engine ready in {:.1}s", elapsed.as_secs_f32());
+    vram_used
 }
 
 /// Output token budget: proportional to the input so a short message cannot
@@ -580,6 +672,7 @@ struct Slot {
     /// Sequence id in the shared context.
     seq: i32,
     prompt: Prompt,
+    prefix: PrefixUse,
     generated: Vec<LlamaToken>,
     decoder: encoding_rs::Decoder,
     output: String,
@@ -720,6 +813,7 @@ impl<'m> Worker<'m> {
             started: Instant::now(),
             seq: 0,
             prompt: Prompt::default(),
+            prefix: PrefixUse::Off,
             generated: Vec::new(),
             decoder: encoding_rs::UTF_8.new_decoder(),
             output: String::new(),
@@ -728,6 +822,9 @@ impl<'m> Worker<'m> {
             .unwrap_or_else(|_| Err(panicked()))
         {
             Ok(prompt) => {
+                if self.prefixes.enabled() && prompt.prefix.is_none() {
+                    slot.prefix = PrefixUse::Skipped;
+                }
                 slot.prompt = prompt;
                 Some(slot)
             }
@@ -744,14 +841,16 @@ impl<'m> Worker<'m> {
             .find(|&seq| slots.iter().all(|other| other.seq != seq))
             .unwrap_or_default();
         let vocab = self.model.vocab();
+        let started = Instant::now();
         let end = match catch_unwind(AssertUnwindSafe(|| {
-            let token = self.decode_prompt(&slot)?;
+            let token = self.decode_prompt(&mut slot)?;
             Ok(slot.push(token, &vocab))
         })) {
             Ok(Ok(end)) => end,
             Ok(Err(err)) => Some(Err(err)),
             Err(_) => Some(Err(panicked())),
         };
+        Metrics::add_time(&self.metrics.prompt_micros, started);
         match end {
             None => slots.push(slot),
             Some(result) => {
@@ -789,12 +888,17 @@ impl<'m> Worker<'m> {
                 let pos = i32::try_from(slot.prompt.tokens.len() + slot.generated.len() - 1)?;
                 self.batch.add(token, pos, &[slot.seq], true)?;
             }
+            let started = Instant::now();
             self.ctx
                 .decode(&mut self.batch)
                 .context("generation decode failed")?;
             let mut index = 0;
             for logits in 0..slots.len() {
+                // The first one waits for the result of the decode.
                 let token = self.sampler.sample(&self.ctx, i32::try_from(logits)?);
+                if logits == 0 {
+                    Metrics::add_time(&self.metrics.generation_micros, started);
+                }
                 match slots[index].push(token, &vocab) {
                     None => index += 1,
                     Some(result) => {
@@ -859,6 +963,7 @@ impl<'m> Worker<'m> {
                 output_tokens: slot.generated.len(),
                 queue_time: slot.queue_time,
                 inference_time,
+                prefix: slot.prefix,
             })
         });
         self.reply(slot.job, result);
@@ -958,7 +1063,7 @@ impl<'m> Worker<'m> {
     /// Fill a sequence with a static prefix: from the cache, or by decoding
     /// it, and then the state is kept. The sequence is emptied first and gets
     /// only the prefix, so a kept state never contains anything of a message.
-    fn load_prefix(&mut self, prefix: &Arc<StaticPrefix>, seq: i32) -> anyhow::Result<()> {
+    fn load_prefix(&mut self, prefix: &Arc<StaticPrefix>, seq: i32) -> anyhow::Result<PrefixUse> {
         let started = Instant::now();
         let tokens = prefix.tokens();
         self.clear_seq(seq);
@@ -967,8 +1072,11 @@ impl<'m> Worker<'m> {
             let expected = kept.positions;
             if restored.is_ok() && self.positions(seq) == expected {
                 self.metrics.prefix_hits.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .prefix_tokens
+                    .fetch_add(tokens.len() as u64, Ordering::Relaxed);
                 debug!(tokens = tokens.len(), elapsed = ?started.elapsed(), "prompt start reused");
-                return Ok(());
+                return Ok(PrefixUse::Hit);
             }
             warn!(?restored, "a kept prompt start could not be restored");
             self.prefixes.remove(prefix);
@@ -980,7 +1088,7 @@ impl<'m> Worker<'m> {
         let positions = self.positions(seq);
         if usize::try_from(positions.1).ok() != Some(tokens.len() - 1) {
             warn!(?positions, "unexpected positions, prompt start not kept");
-            return Ok(());
+            return Ok(PrefixUse::Miss);
         }
         match self.ctx.state_seq_get(seq, LlamaStateSeqFlags::empty()) {
             Ok(state) => {
@@ -998,7 +1106,7 @@ impl<'m> Worker<'m> {
         self.metrics
             .prefix_bytes
             .store(i64::try_from(bytes)?, Ordering::Relaxed);
-        Ok(())
+        Ok(PrefixUse::Miss)
     }
 
     /// First and last position in a sequence, -1 if it is empty.
@@ -1010,10 +1118,11 @@ impl<'m> Worker<'m> {
     }
 
     /// Decode the prompt into the job's sequence and sample the first token.
-    fn decode_prompt(&mut self, slot: &Slot) -> Result<LlamaToken, EngineError> {
+    fn decode_prompt(&mut self, slot: &mut Slot) -> Result<LlamaToken, EngineError> {
         let mut done = 0;
         if let Some(prefix) = &slot.prompt.prefix {
-            self.load_prefix(prefix, slot.seq)
+            slot.prefix = self
+                .load_prefix(prefix, slot.seq)
                 .map_err(EngineError::Internal)?;
             done = prefix.tokens().len();
         }
@@ -1240,7 +1349,7 @@ mod tests {
             scope.spawn(move || {
                 let ctx = loader::create_context(backend, model, &config.load, &plan).unwrap();
                 let n_ctx = ctx.n_ctx() / config.load.parallel;
-                let info = describe_model(model, n_ctx, config.prompt.clone()).unwrap();
+                let info = Arc::new(describe_model(model, n_ctx, config.prompt.clone()).unwrap());
                 ready.send(info.clone()).unwrap();
                 Worker::new(model, ctx, info, config, &worker_metrics).serve(&rx);
             });

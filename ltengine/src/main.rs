@@ -15,6 +15,7 @@ use tracing_subscriber::EnvFilter;
 
 mod api;
 mod banner;
+mod bench;
 mod cache;
 mod chat_template;
 mod engine;
@@ -42,6 +43,9 @@ include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 #[derive(Parser, Debug, Clone)]
 #[command(version, about = "Local AI machine translation API", long_about = None)]
 pub struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Hostname to bind to
     #[arg(long, env = "LTENGINE_HOST", default_value = "0.0.0.0")]
     host: String,
@@ -148,7 +152,33 @@ pub struct Args {
     healthcheck: bool,
 }
 
+#[derive(clap::Subcommand, Debug, Clone)]
+enum Command {
+    /// Translate a test set and record outputs and times, without a server.
+    /// Engine options go before "bench" or come from the environment.
+    Bench(bench::BenchArgs),
+}
+
 impl Args {
+    /// The options that affect speed and output, for benchmark reports.
+    fn settings(&self) -> serde_json::Value {
+        serde_json::json!({
+            "prompt_config": self.prompt_config,
+            "cpu": self.cpu,
+            "gpu_layers": format!("{:?}", self.gpu_layers),
+            "vram_margin": self.vram_margin,
+            "ctx_size": self.ctx_size,
+            "batch_size": self.batch_size,
+            "ubatch_size": self.ubatch_size,
+            "threads": self.threads,
+            "kv_cache_type": self.kv_cache_type,
+            "flash_attn": self.flash_attn,
+            "max_new_tokens": self.max_new_tokens,
+            "parallel": self.parallel,
+            "prefix_cache": self.prefix_cache,
+        })
+    }
+
     fn engine_config(&self) -> anyhow::Result<EngineConfig> {
         // An empty variable means "not set", as in compose files.
         let prompt = match &self.prompt_config {
@@ -231,6 +261,13 @@ async fn main() -> std::io::Result<()> {
         .engine_config()
         .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
     let engine = Engine::start(config, metrics.clone());
+    if let Some(Command::Bench(options)) = &args.command {
+        // Never dropped: the worker must not free the model while the process exits.
+        std::mem::forget(engine.clone());
+        return bench::run(options, &args, engine, &metrics)
+            .await
+            .map_err(|err| std::io::Error::other(format!("{err:#}")));
+    }
     let state = web::Data::new(api::AppState {
         args: args.clone(),
         engine,

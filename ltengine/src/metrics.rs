@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DURATION_BUCKETS: [f64; 12] = [
     0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0,
@@ -61,7 +61,10 @@ pub struct Metrics {
     pub prefix_hits: AtomicU64,
     pub prefix_misses: AtomicU64,
     pub prefix_skipped: AtomicU64,
+    pub prefix_tokens: AtomicU64,
     pub prefix_bytes: AtomicI64,
+    pub prompt_micros: AtomicU64,
+    pub generation_micros: AtomicU64,
     pub input_tokens: AtomicU64,
     pub output_tokens: AtomicU64,
     pub active: AtomicI64,
@@ -73,6 +76,12 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// Add the time since `started` to a counter of microseconds.
+    pub fn add_time(counter: &AtomicU64, started: Instant) {
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        counter.fetch_add(micros, Ordering::Relaxed);
+    }
+
     /// Render all metrics.
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(4096);
@@ -138,6 +147,12 @@ impl Metrics {
             "Prompts that did not start with the static tokens of their language pair.",
             load(&self.prefix_skipped),
         );
+        counter(
+            &mut out,
+            "ltengine_prefix_cache_tokens_total",
+            "Prompt tokens that did not have to be computed.",
+            load(&self.prefix_tokens),
+        );
         gauge(
             &mut out,
             "ltengine_prefix_cache_bytes",
@@ -156,6 +171,24 @@ impl Metrics {
             "Tokens generated.",
             load(&self.output_tokens),
         );
+        for (name, help, micros) in [
+            (
+                "ltengine_prompt_seconds_total",
+                "Time spent computing prompts.",
+                &self.prompt_micros,
+            ),
+            (
+                "ltengine_generation_seconds_total",
+                "Time spent generating tokens.",
+                &self.generation_micros,
+            ),
+        ] {
+            let seconds = load(micros) as f64 / 1e6;
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {seconds}"
+            );
+        }
         gauge(
             &mut out,
             "ltengine_active_inferences",
@@ -196,6 +229,22 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_sample_has_a_type_and_a_number() {
+        let text = Metrics::default().render();
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            let (name, value) = line.split_once(' ').unwrap();
+            assert!(value.parse::<f64>().is_ok(), "{line}");
+            let name = name.split('{').next().unwrap();
+            let family = ["_bucket", "_sum", "_count"]
+                .iter()
+                .find_map(|suffix| name.strip_suffix(suffix))
+                .unwrap_or(name);
+            assert!(text.contains(&format!("# TYPE {family} ")), "{line}");
+        }
+        assert!(text.contains("\nltengine_generation_seconds_total 0\n"));
+    }
 
     #[test]
     fn histogram_buckets_are_cumulative() {

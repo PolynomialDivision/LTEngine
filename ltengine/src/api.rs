@@ -11,11 +11,11 @@ use tracing::info;
 
 use crate::Args;
 use crate::cache::{CacheKey, TranslationCache};
-use crate::engine::{Engine, EngineError, Request};
+use crate::engine::{Engine, EngineError};
 use crate::error_response::ErrorResponse;
-use crate::formatting::match_source_style;
+
 use crate::languages::{LANGUAGES, Language, detect_lang, get_language_from_code};
-use crate::markup;
+
 use crate::metrics::Metrics;
 
 /// Shared state for all handlers.
@@ -333,20 +333,9 @@ async fn run_translation(
         return Ok((hit, detected));
     }
 
-    let as_markdown = format == "html" && model.prompt.translates_html_as_markdown();
-    let text = if as_markdown {
-        markup::html_to_markdown(q)
-    } else {
-        q.to_owned()
-    };
     let output = state
         .engine
-        .translate(Request {
-            source: source_lang,
-            target: target_lang,
-            format: format.to_owned(),
-            text,
-        })
+        .translate_text(q, source_lang, target_lang, format)
         .await
         .map_err(engine_error)?;
 
@@ -362,15 +351,8 @@ async fn run_translation(
         "translated"
     );
 
-    let text = if format == "text" {
-        match_source_style(q, &output.text)
-    } else if as_markdown {
-        markup::markdown_to_html(&output.text, q)
-    } else {
-        output.text
-    };
-    state.cache.insert(cache_key, text.clone());
-    Ok((text, detected))
+    state.cache.insert(cache_key, output.text.clone());
+    Ok((output.text, detected))
 }
 
 #[post("/translate_file")]
