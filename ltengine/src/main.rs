@@ -22,6 +22,7 @@ mod error_response;
 mod formatting;
 mod languages;
 mod loader;
+mod markers;
 mod markup;
 mod metrics;
 mod models;
