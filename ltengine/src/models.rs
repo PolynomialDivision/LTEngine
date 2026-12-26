@@ -66,6 +66,14 @@ pub static MODELS: LazyLock<BTreeMap<&'static str, HuggingFace>> = LazyLock::new
                 "google_gemma-4-E4B-it-Q4_0.gguf",
             ),
         ),
+        // Best with prompts/gemma4.toml.
+        (
+            "gemma4-12b",
+            hf(
+                "bartowski/gemma-4-12B-it-GGUF",
+                "gemma-4-12B-it-Q4_K_M.gguf",
+            ),
+        ),
     ])
 });
 
