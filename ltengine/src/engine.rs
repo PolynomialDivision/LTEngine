@@ -25,18 +25,20 @@ use anyhow::{Context, anyhow};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
+use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::vocab::LlamaVocab;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
+use crate::chat_template::SpecialTokens;
 use crate::formatting::clean_model_output;
 use crate::languages::Language;
 use crate::loader::{self, GpuLayers, LoadConfig};
 use crate::metrics::Metrics;
-use crate::prompt::{self, PromptFormat};
+use crate::prompt::{Frame, Prompter};
+use crate::prompt_config::PromptConfig;
 
 /// Give up on GPU fallback after this many load attempts.
 const MAX_LOAD_ATTEMPTS: usize = 24;
@@ -49,6 +51,8 @@ pub struct EngineConfig {
     /// Local GGUF path.
     pub model_file: String,
     pub load: LoadConfig,
+    /// Prompt texts and style.
+    pub prompt: PromptConfig,
     /// Absolute cap on generated tokens per request.
     pub max_new_tokens: u32,
     /// Requests that may wait for the worker while it is busy.
@@ -132,7 +136,7 @@ pub struct Output {
 /// Read-only facts about the loaded model.
 #[derive(Debug)]
 pub struct ModelInfo {
-    pub prompt: PromptFormat,
+    pub prompt: Prompter,
     /// Context of one job, in tokens.
     pub n_ctx: u32,
 }
@@ -328,7 +332,11 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
                     .map_or(n_layer + 1, |n| n.min(n_layer + 1));
                 match loader::create_context(backend, &model, &config.load, &plan) {
                     Ok(ctx) => {
-                        let info = describe_model(&model, ctx.n_ctx() / config.load.parallel);
+                        let info = describe_model(
+                            &model,
+                            ctx.n_ctx() / config.load.parallel,
+                            config.prompt.clone(),
+                        )?;
                         log_ready(
                             backend,
                             &plan,
@@ -373,14 +381,28 @@ fn run(config: &EngineConfig, shared: &Shared, rx: Receiver<Job>) -> anyhow::Res
     ))
 }
 
-fn describe_model(model: &LlamaModel, n_ctx: u32) -> Arc<ModelInfo> {
+fn describe_model(
+    model: &LlamaModel,
+    n_ctx: u32,
+    config: PromptConfig,
+) -> anyhow::Result<Arc<ModelInfo>> {
     let meta = |key: &str| model.meta_val_str(key).ok();
     let architecture = meta("general.architecture");
-    let template = model
-        .chat_template(None)
-        .ok()
-        .and_then(|t| t.to_string().ok());
-    let prompt = PromptFormat::detect(architecture.as_deref(), template.as_deref());
+    let chat_template = model.chat_template(None).ok();
+    let template = chat_template.as_ref().and_then(|t| t.to_string().ok());
+    // llama.cpp's built-in version of the template around one user message.
+    let legacy = |text: &str| -> anyhow::Result<String> {
+        let template = chat_template.as_ref().context("no chat template")?;
+        let message = LlamaChatMessage::new("user".into(), text.to_owned())?;
+        Ok(model.apply_chat_template(template, &[message], true)?)
+    };
+    let prompt = Prompter::new(
+        config,
+        architecture.as_deref(),
+        template.as_deref(),
+        special_tokens(model),
+        legacy,
+    )?;
 
     info!(
         name = meta("general.name").unwrap_or_default(),
@@ -395,13 +417,30 @@ fn describe_model(model: &LlamaModel, n_ctx: u32) -> Arc<ModelInfo> {
         prompt_format = prompt.name(),
         "model loaded"
     );
-    if matches!(prompt, PromptFormat::TranslateGemma(_)) {
+    if prompt.needs_source() {
         info!(
             "TranslateGemma detected: using the native translation prompt with explicit language codes"
         );
     }
 
-    Arc::new(ModelInfo { prompt, n_ctx })
+    Ok(Arc::new(ModelInfo { prompt, n_ctx }))
+}
+
+fn special_tokens(model: &LlamaModel) -> SpecialTokens {
+    let vocab = model.vocab();
+    let text = |token: LlamaToken| {
+        let known = (0..vocab.n_tokens()).contains(&token.0);
+        known
+            .then(|| vocab.text(token))
+            .flatten()
+            .map(|text| text.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    SpecialTokens {
+        bos: text(vocab.bos()),
+        eos: text(vocab.eos()),
+        adds_bos: vocab.should_add_bos(),
+    }
 }
 
 fn log_ready(
@@ -470,6 +509,16 @@ fn ends_in_loop(tokens: &[LlamaToken]) -> bool {
     })
 }
 
+/// What a job sends to the model.
+#[derive(Default)]
+struct Prompt {
+    tokens: Vec<LlamaToken>,
+    /// Output budget in tokens.
+    max_new: usize,
+    /// The prompt ends inside a reasoning block.
+    in_reasoning: bool,
+}
+
 /// A job that has left the queue, from its prompt to its reply.
 struct Slot {
     job: Job,
@@ -477,8 +526,7 @@ struct Slot {
     started: Instant,
     /// Sequence id in the shared context.
     seq: i32,
-    prompt: Vec<LlamaToken>,
-    max_new: usize,
+    prompt: Prompt,
     generated: Vec<LlamaToken>,
     decoder: encoding_rs::Decoder,
     output: String,
@@ -491,13 +539,13 @@ impl Slot {
         if vocab.is_eog(token) {
             return Some(Ok(()));
         }
-        if self.generated.len() == self.max_new {
+        let max_new = self.prompt.max_new;
+        if self.generated.len() == max_new {
             warn!(
-                input_tokens = self.prompt.len(),
-                max_new = self.max_new,
-                "generation hit the output limit"
+                input_tokens = self.prompt.tokens.len(),
+                max_new, "generation hit the output limit"
             );
-            return Some(Err(EngineError::OutputLimit(self.max_new)));
+            return Some(Err(EngineError::OutputLimit(max_new)));
         }
         let piece = vocab.token_to_piece(token, true, None);
         // decode_to_string never grows its destination; the bound covers an incomplete
@@ -522,10 +570,10 @@ impl Slot {
             && ends_in_loop(&self.generated)
         {
             warn!(
-                input_tokens = self.prompt.len(),
+                input_tokens = self.prompt.tokens.len(),
                 n_out, "generation stopped in a repetition loop"
             );
-            return Some(Err(EngineError::OutputLimit(self.max_new)));
+            return Some(Err(EngineError::OutputLimit(max_new)));
         }
         None
     }
@@ -539,7 +587,6 @@ struct Worker<'m> {
     model: &'m LlamaModel,
     ctx: LlamaContext<'m>,
     info: Arc<ModelInfo>,
-    chat_template: Option<LlamaChatTemplate>,
     batch: LlamaBatch<'static>,
     n_batch: usize,
     sampler: LlamaSampler,
@@ -559,15 +606,10 @@ impl<'m> Worker<'m> {
         metrics: &'m Metrics,
     ) -> Self {
         let n_batch = ctx.n_batch() as usize;
-        let chat_template = match info.prompt {
-            PromptFormat::Chat { .. } => model.chat_template(None).ok(),
-            PromptFormat::TranslateGemma(_) => None,
-        };
         Worker {
             model,
             ctx,
             info,
-            chat_template,
             batch: LlamaBatch::new(n_batch, 1),
             n_batch,
             // Translation wants the single most likely output: greedy decoding
@@ -622,8 +664,7 @@ impl<'m> Worker<'m> {
             queue_time,
             started: Instant::now(),
             seq: 0,
-            prompt: Vec::new(),
-            max_new: 0,
+            prompt: Prompt::default(),
             generated: Vec::new(),
             decoder: encoding_rs::UTF_8.new_decoder(),
             output: String::new(),
@@ -631,9 +672,8 @@ impl<'m> Worker<'m> {
         match catch_unwind(AssertUnwindSafe(|| self.tokenize(&slot.job.request)))
             .unwrap_or_else(|_| Err(panicked()))
         {
-            Ok((prompt, max_new)) => {
+            Ok(prompt) => {
                 slot.prompt = prompt;
-                slot.max_new = max_new;
                 Some(slot)
             }
             Err(err) => {
@@ -691,7 +731,7 @@ impl<'m> Worker<'m> {
                     .generated
                     .last()
                     .expect("a running job has a token to decode");
-                let pos = i32::try_from(slot.prompt.len() + slot.generated.len() - 1)?;
+                let pos = i32::try_from(slot.prompt.tokens.len() + slot.generated.len() - 1)?;
                 self.batch.add(token, pos, &[slot.seq], true)?;
             }
             self.ctx
@@ -742,17 +782,21 @@ impl<'m> Worker<'m> {
         let result = result.and_then(|()| {
             self.metrics
                 .input_tokens
-                .fetch_add(slot.prompt.len() as u64, Ordering::Relaxed);
+                .fetch_add(slot.prompt.tokens.len() as u64, Ordering::Relaxed);
             self.metrics
                 .output_tokens
                 .fetch_add(slot.generated.len() as u64, Ordering::Relaxed);
-            let text = clean_model_output(&slot.output, &slot.job.request.text, false);
+            let text = clean_model_output(
+                &slot.output,
+                &slot.job.request.text,
+                slot.prompt.in_reasoning,
+            );
             if text.is_empty() {
                 return Err(EngineError::EmptyOutput);
             }
             Ok(Output {
                 text: text.to_owned(),
-                input_tokens: slot.prompt.len(),
+                input_tokens: slot.prompt.tokens.len(),
                 output_tokens: slot.generated.len(),
                 queue_time: slot.queue_time,
                 inference_time,
@@ -775,48 +819,31 @@ impl<'m> Worker<'m> {
         let _ = job.reply.send(result);
     }
 
-    fn render_prompt(&self, request: &Request) -> Result<String, EngineError> {
-        match &self.info.prompt {
-            PromptFormat::TranslateGemma(tg) => {
-                let source = request.source.ok_or_else(|| {
-                    EngineError::UnsupportedLanguage("source language is required".into())
-                })?;
-                tg.render(source.code, request.target.code, &request.text)
-                    .map_err(|e| EngineError::UnsupportedLanguage(e.to_string()))
-            }
-            PromptFormat::Chat { gemma_fallback } => {
-                let chat = prompt::chat_prompt(
-                    &request.format,
-                    request.source.map(|l| l.name),
-                    request.target.name,
-                    &request.text,
-                );
-                let message = LlamaChatMessage::new(
-                    "user".into(),
-                    format!("{}\n\n{}", chat.system, chat.user),
-                )
-                .map_err(|e| EngineError::Internal(e.into()))?;
-                let applied = self
-                    .chat_template
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("model has no chat template"))
-                    .and_then(|t| Ok(self.model.apply_chat_template(t, &[message], true)?));
-                match applied {
-                    Ok(prompt) => Ok(prompt),
-                    Err(_) if *gemma_fallback => Ok(prompt::gemma_fallback(&chat)),
-                    Err(err) => Err(EngineError::Internal(
-                        err.context("unable to apply the chat template"),
-                    )),
-                }
+    fn frame(&self, request: &Request) -> Result<Frame, EngineError> {
+        let prompt = &self.info.prompt;
+        if request.source.is_none() && prompt.needs_source() {
+            return Err(EngineError::UnsupportedLanguage(
+                "source language is required".into(),
+            ));
+        }
+        for language in request.source.iter().chain([&request.target]) {
+            if !prompt.supports_language(language.code) {
+                return Err(EngineError::UnsupportedLanguage(format!(
+                    "language '{}' is not supported by this model",
+                    language.code
+                )));
             }
         }
+        prompt
+            .frame(request.source, request.target, &request.format)
+            .map_err(EngineError::Internal)
     }
 
     /// The prompt tokens and the output budget.
-    fn tokenize(&self, request: &Request) -> Result<(Vec<LlamaToken>, usize), EngineError> {
-        let prompt = self.render_prompt(request)?;
+    fn tokenize(&self, request: &Request) -> Result<Prompt, EngineError> {
+        let frame = self.frame(request)?;
         let vocab = self.model.vocab();
-        let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+        let tokens = vocab.tokenize(frame.prompt(&request.text).as_bytes(), true, true);
         if tokens.is_empty() {
             return Err(EngineError::Internal(anyhow!("the prompt has no tokens")));
         }
@@ -831,14 +858,23 @@ impl<'m> Worker<'m> {
                 n_ctx: self.info.n_ctx,
             });
         }
-        let max_new = output_budget(text_tokens, self.max_new_tokens).min(room);
-        Ok((tokens, max_new))
+        // Reasoning has no relation to the length of the message.
+        let max_new = if self.info.prompt.thinking() {
+            self.max_new_tokens as usize
+        } else {
+            output_budget(text_tokens, self.max_new_tokens)
+        };
+        Ok(Prompt {
+            tokens,
+            max_new: max_new.min(room),
+            in_reasoning: frame.opens_thinking(),
+        })
     }
 
     /// Decode the prompt into the job's sequence and sample the first token.
     fn decode_prompt(&mut self, slot: &Slot) -> Result<LlamaToken, EngineError> {
         let internal = |e: anyhow::Error| EngineError::Internal(e);
-        let tokens = &slot.prompt;
+        let tokens = &slot.prompt.tokens;
         let last = tokens.len() - 1;
         for (chunk_index, chunk) in tokens.chunks(self.n_batch).enumerate() {
             if slot.job.cancelled.load(Ordering::Acquire) {
@@ -934,6 +970,7 @@ mod tests {
                 flash_attn: None,
                 parallel: 2,
             },
+            prompt: PromptConfig::default(),
             max_new_tokens: 256,
             queue_size: 4,
             queue_timeout: Duration::from_secs(600),

@@ -8,15 +8,63 @@
 //!   built-in template engine cannot express that structure. It only sees
 //!   `<start_of_turn>` and falls back to a plain Gemma wrapper. So we render
 //!   the Jinja template embedded in the GGUF ourselves with minijinja.
-//! * **Generic chat models** (Gemma 3/4, …): a system + user prompt rendered
-//!   through llama.cpp's chat template support.
+//! * **Generic chat models** (Gemma 3/4, Qwen, …): a system and a user message
+//!   rendered through the model's own chat template (`chat_template.rs`). Their
+//!   texts come from the prompt config (`prompt_config.rs`).
+//!
+//! Templates never see the message. They are rendered around a stand-in, and
+//! the message goes into the resulting [`Frame`] as it is.
 
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow};
 use minijinja::{Environment, ErrorKind, context};
+use tracing::{info, warn};
+
+use crate::chat_template::{ChatTemplate, SpecialTokens};
+use crate::languages::Language;
+use crate::prompt_config::{Profile, PromptConfig};
 
 const TEMPLATE_NAME: &str = "chat";
+
+/// A rendered prompt without its message: what the template puts before and
+/// after it. Depends on the languages and the format of a request only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub before: String,
+    pub after: String,
+}
+
+impl Frame {
+    /// Stands for the message while a template is rendered. Private-use
+    /// characters keep it apart from any real text.
+    pub const TEXT: &'static str = "\u{E000}message\u{E001}";
+
+    /// Cut a prompt that was rendered with [`Frame::TEXT`] as its message.
+    pub fn split(rendered: &str) -> Result<Self> {
+        let mut parts = rendered.split(Self::TEXT);
+        let (Some(before), Some(after), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(anyhow!(
+                "the template does not contain the message exactly once"
+            ));
+        };
+        Ok(Frame {
+            before: before.to_owned(),
+            after: after.to_owned(),
+        })
+    }
+
+    /// The complete prompt for a message (without BOS, which the tokenizer
+    /// adds). Whitespace around the message is dropped.
+    pub fn prompt(&self, text: &str) -> String {
+        [&self.before, text.trim(), &self.after].concat()
+    }
+
+    /// The prompt ends inside a reasoning block, so the output starts in it.
+    pub fn opens_thinking(&self) -> bool {
+        self.after.trim_end().ends_with("<think>")
+    }
+}
 
 /// How the loaded model expects translation requests to be phrased.
 #[derive(Debug)]
@@ -75,6 +123,135 @@ impl PromptFormat {
             PromptFormat::TranslateGemma(tg) => tg.language_name(code).is_some(),
             PromptFormat::Chat { .. } => true,
         }
+    }
+}
+
+/// Builds the prompts for the loaded model.
+#[derive(Debug)]
+pub struct Prompter {
+    format: PromptFormat,
+    config: PromptConfig,
+    /// How a chat model wants its messages; `None` for TranslateGemma.
+    chat: Option<ChatTemplate>,
+}
+
+impl Prompter {
+    /// Pick the prompt for a model and try it, so that a config or template
+    /// that does not work stops the engine at startup. `legacy` renders one
+    /// user message with llama.cpp's built-in version of the chat template.
+    pub fn new(
+        config: PromptConfig,
+        architecture: Option<&str>,
+        template: Option<&str>,
+        tokens: SpecialTokens,
+        legacy: impl Fn(&str) -> Result<String>,
+    ) -> Result<Self> {
+        let detected = PromptFormat::detect(architecture, template);
+        let is_translategemma = matches!(detected, PromptFormat::TranslateGemma(_));
+        let format = match config.profile {
+            Profile::TranslateGemma if !is_translategemma => {
+                warn!("the prompt config forces the TranslateGemma prompt on another model");
+                PromptFormat::TranslateGemma(Box::new(TranslateGemma::builtin()))
+            }
+            Profile::Chat if is_translategemma => {
+                warn!("the prompt config forces the chat prompt on a TranslateGemma model");
+                PromptFormat::Chat {
+                    gemma_fallback: true,
+                }
+            }
+            _ => detected,
+        };
+
+        let chat = match format {
+            PromptFormat::TranslateGemma(_) => {
+                if config.has_chat_settings {
+                    warn!("[chat] and [names] of the prompt config do not apply to TranslateGemma");
+                }
+                None
+            }
+            PromptFormat::Chat { gemma_fallback } => {
+                config.check_chat_style()?;
+                let template =
+                    ChatTemplate::new(template, tokens, config.thinking, legacy, gemma_fallback)?;
+                info!(template = template.name(), "chat prompt");
+                Some(template)
+            }
+        };
+
+        let prompter = Prompter {
+            format,
+            config,
+            chat,
+        };
+        prompter.probe().context("the prompt cannot be rendered")?;
+        Ok(prompter)
+    }
+
+    /// Render every kind of request once.
+    fn probe(&self) -> Result<()> {
+        let language = |code| {
+            crate::languages::get_language_from_code(code)
+                .ok_or_else(|| anyhow!("no language {code}"))
+        };
+        let (source, target) = (language("en")?, language("de")?);
+        for format in ["text", "html"] {
+            let frame = self.frame(Some(source), target, format)?;
+            if self.chat.is_some() {
+                self.frame(None, target, format)?;
+            }
+            if frame.opens_thinking() && !self.config.thinking {
+                warn!("the chat template always opens a reasoning block: expect slow translations");
+            }
+        }
+        Ok(())
+    }
+
+    /// The prompt around a message. `source` is `None` when the source
+    /// language is unknown.
+    pub fn frame(
+        &self,
+        source: Option<&Language>,
+        target: &Language,
+        format: &str,
+    ) -> Result<Frame> {
+        match (&self.format, &self.chat) {
+            (PromptFormat::TranslateGemma(tg), _) => {
+                let source = source.context("source language is required")?;
+                let style = self.config.style(Some(source), target);
+                tg.frame(source.code, target.code, &style)
+            }
+            (PromptFormat::Chat { .. }, Some(template)) => {
+                let prompt = self.config.chat_prompt(format, source, target, Frame::TEXT);
+                Frame::split(&template.render(&prompt)?)
+            }
+            (PromptFormat::Chat { .. }, None) => Err(anyhow!("no chat template")),
+        }
+    }
+
+    /// Whether the model is asked to reason before it answers.
+    pub fn thinking(&self) -> bool {
+        self.config.thinking && self.chat.is_some()
+    }
+
+    /// TranslateGemma's prompt names the source language; chat models can do
+    /// without.
+    pub fn needs_source(&self) -> bool {
+        matches!(self.format, PromptFormat::TranslateGemma(_))
+    }
+
+    /// See [`PromptFormat::name`].
+    pub fn name(&self) -> &'static str {
+        self.format.name()
+    }
+
+    /// See [`PromptFormat::translates_html_as_markdown`].
+    pub fn translates_html_as_markdown(&self) -> bool {
+        self.format.translates_html_as_markdown()
+    }
+
+    /// See [`PromptFormat::supports_language`].
+    pub fn supports_language(&self, code: &str) -> bool {
+        self.format.supports_language(code)
     }
 }
 
@@ -142,6 +319,13 @@ impl TranslateGemma {
 
     /// Render the complete prompt (without BOS, which the tokenizer adds).
     pub fn render(&self, source: &str, target: &str, text: &str) -> Result<String> {
+        Ok(self.frame(source, target, "")?.prompt(text))
+    }
+
+    /// The prompt around a message. `style` is an extra instruction, which
+    /// the official template has no place for: with one, the built-in copy of
+    /// the template is used.
+    pub fn frame(&self, source: &str, target: &str, style: &str) -> Result<Frame> {
         let source_name = self
             .language_name(source)
             .ok_or_else(|| anyhow!("language '{source}' is not supported by this model"))?;
@@ -149,51 +333,51 @@ impl TranslateGemma {
             .language_name(target)
             .ok_or_else(|| anyhow!("language '{target}' is not supported by this model"))?;
 
-        match &self.env {
-            Some(env) => {
-                let content = context! {
-                    type => "text",
-                    source_lang_code => source,
-                    target_lang_code => target,
-                    text => text,
-                };
-                let messages = vec![context! { role => "user", content => vec![content] }];
-                Ok(env.get_template(TEMPLATE_NAME)?.render(context! {
-                    messages => messages,
-                    bos_token => "",
-                    add_generation_prompt => true,
-                })?)
-            }
-            None => Ok(render_builtin(
+        let Some(env) = self.env.as_ref().filter(|_| style.is_empty()) else {
+            return Ok(builtin_frame(
                 source,
                 source_name,
                 target,
                 target_name,
-                text,
-            )),
-        }
+                style,
+            ));
+        };
+        let content = context! {
+            type => "text",
+            source_lang_code => source,
+            target_lang_code => target,
+            text => Frame::TEXT,
+        };
+        let messages = vec![context! { role => "user", content => vec![content] }];
+        Frame::split(&env.get_template(TEMPLATE_NAME)?.render(context! {
+            messages => messages,
+            bos_token => "",
+            add_generation_prompt => true,
+        })?)
     }
 }
 
-fn render_builtin(
+fn builtin_frame(
     source: &str,
     source_name: &str,
     target: &str,
     target_name: &str,
-    text: &str,
-) -> String {
+    style: &str,
+) -> Frame {
     let source = source.replace('_', "-");
     let target = target.replace('_', "-");
-    format!(
-        "<start_of_turn>user\n\
-         You are a professional {source_name} ({source}) to {target_name} ({target}) translator. \
-         Your goal is to accurately convey the meaning and nuances of the original {source_name} text \
-         while adhering to {target_name} grammar, vocabulary, and cultural sensitivities.\n\
-         Produce only the {target_name} translation, without any additional explanations or commentary. \
-         Please translate the following {source_name} text into {target_name}:\n\n\n{text}<end_of_turn>\n\
-         <start_of_turn>model\n",
-        text = text.trim(),
-    )
+    let gap = if style.is_empty() { "" } else { " " };
+    Frame {
+        before: format!(
+            "<start_of_turn>user\n\
+             You are a professional {source_name} ({source}) to {target_name} ({target}) translator. \
+             Your goal is to accurately convey the meaning and nuances of the original {source_name} text \
+             while adhering to {target_name} grammar, vocabulary, and cultural sensitivities.{gap}{style}\n\
+             Produce only the {target_name} translation, without any additional explanations or commentary. \
+             Please translate the following {source_name} text into {target_name}:\n\n\n"
+        ),
+        after: "<end_of_turn>\n<start_of_turn>model\n".to_owned(),
+    }
 }
 
 /// Extract `"code": "Name"` pairs from the `{% set languages = {...} %}` block.
@@ -268,49 +452,6 @@ const BUILTIN_LANGUAGES: &[(&str, &str)] = &[
     ("zh-Hans", "Chinese"),
     ("zh-Hant", "Chinese"),
 ];
-
-/// Instruction prompt for generic chat models.
-pub struct ChatPrompt {
-    /// System instructions.
-    pub system: &'static str,
-    /// User turn containing the text.
-    pub user: String,
-}
-
-/// Build the instruction prompt for generic chat models. `source_name` is
-/// `None` when the source language is unknown (auto-detect failed).
-pub fn chat_prompt(
-    format: &str,
-    source_name: Option<&str>,
-    target_name: &str,
-    text: &str,
-) -> ChatPrompt {
-    let system = if format == "html" {
-        "You are an expert linguist, specializing in translation. You are able to capture the nuances of the languages you translate. You pay attention to masculine/feminine/plural and proper use of articles and grammar. You always provide natural sounding translations that fully preserve the meaning of the original text. You never provide explanations for your work. You must preserve all HTML tags and elements in the translation. You always answer with the translated text and nothing else."
-    } else {
-        "You are an expert linguist, specializing in translation. You are able to capture the nuances of the languages you translate. You pay attention to masculine/feminine/plural and proper use of articles and grammar. You always provide natural sounding translations that fully preserve the meaning of the original text. You never provide explanations for your work. You always answer with the translated text and nothing else."
-    };
-
-    let user = match source_name {
-        Some(source) => format!(
-            "Translate the text below from {source} to {target_name}.\n\n{source}: {text}\n\n{target_name}:\n"
-        ),
-        None => format!(
-            "Translate the text below to {target_name}.\n\nText: {text}\n\n{target_name}:\n"
-        ),
-    };
-
-    ChatPrompt { system, user }
-}
-
-/// Hardcoded Gemma turn format for Gemma models whose GGUF template llama.cpp
-/// cannot apply.
-pub fn gemma_fallback(prompt: &ChatPrompt) -> String {
-    format!(
-        "<start_of_turn>user\n{}\n\n{}<end_of_turn>\n<start_of_turn>model\n",
-        prompt.system, prompt.user
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -390,6 +531,128 @@ mod tests {
         for (code, name) in BUILTIN_LANGUAGES {
             assert_eq!(gguf.language_name(code), Some(*name), "{code}");
         }
+    }
+
+    /// The GGUF's template never sees the message; filled into the frame, it
+    /// must give what the template would have rendered.
+    #[test]
+    fn a_filled_frame_equals_the_rendered_template() {
+        let tg = TranslateGemma::from_template(TEMPLATE).unwrap();
+        for text in ["Hallo", "  zwei\n\nZeilen <end_of_turn> {{ x }} \n"] {
+            let content = context! {
+                type => "text", source_lang_code => "de", target_lang_code => "uk", text => text,
+            };
+            let rendered = tg
+                .env
+                .as_ref()
+                .unwrap()
+                .get_template(TEMPLATE_NAME)
+                .unwrap()
+                .render(context! {
+                    messages => vec![context! { role => "user", content => vec![content] }],
+                    bos_token => "",
+                    add_generation_prompt => true,
+                })
+                .unwrap();
+            assert_eq!(tg.render("de", "uk", text).unwrap(), rendered);
+        }
+    }
+
+    fn example(name: &str) -> PromptConfig {
+        let path = format!("{}/../prompts/{name}", env!("CARGO_MANIFEST_DIR"));
+        PromptConfig::load(std::path::Path::new(&path)).unwrap()
+    }
+
+    fn prompter(config: PromptConfig, template: &str) -> Result<Prompter> {
+        Prompter::new(
+            config,
+            None,
+            Some(template),
+            SpecialTokens::default(),
+            |_| anyhow::bail!("not supported"),
+        )
+    }
+
+    fn fixture(name: &str) -> String {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// `rendered_prompts.json` was rendered by Python's jinja2, set up like
+    /// Hugging Face's transformers, from the prompts the models were
+    /// measured with.
+    #[test]
+    fn example_configs_render_the_reference_prompts() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            config: String,
+            template: String,
+            source: String,
+            target: String,
+            text: String,
+            prompt: String,
+        }
+        let cases: Vec<Case> = serde_json::from_str(&fixture("rendered_prompts.json")).unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let config = example(&format!("{}.toml", case.config));
+            let prompter = prompter(config, &fixture(&case.template)).unwrap();
+            let language = |code: &str| crate::languages::get_language_from_code(code).unwrap();
+            let frame = prompter
+                .frame(Some(language(&case.source)), language(&case.target), "text")
+                .unwrap();
+            assert_eq!(frame.prompt(&case.text), case.prompt, "{}", case.config);
+        }
+    }
+
+    #[test]
+    fn every_example_config_loads() {
+        let dir = format!("{}/../prompts", env!("CARGO_MANIFEST_DIR"));
+        let mut n = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let config = example(&name);
+            let template = match config.profile {
+                Profile::TranslateGemma => TEMPLATE.to_owned(),
+                _ => fixture("qwen35_chat_template.jinja"),
+            };
+            prompter(config, &template).unwrap_or_else(|err| panic!("{name}: {err:#}"));
+            n += 1;
+        }
+        assert!(n >= 4);
+    }
+
+    #[test]
+    fn the_profile_follows_the_model_or_the_config() {
+        let config = |text| PromptConfig::parse(text).unwrap();
+        let qwen = fixture("qwen35_chat_template.jinja");
+        assert!(prompter(config(""), TEMPLATE).unwrap().needs_source());
+        assert!(!prompter(config(""), &qwen).unwrap().needs_source());
+        let forced = prompter(config("profile = \"translategemma\""), &qwen).unwrap();
+        assert!(forced.needs_source() && forced.translates_html_as_markdown());
+        // A style nothing uses must not go unnoticed.
+        let unused = "[style]\nall = \"casual\"\n[chat]\nsystem = \"S\"";
+        assert!(prompter(config(unused), &qwen).is_err());
+        assert!(prompter(config(unused), TEMPLATE).is_ok());
+    }
+
+    #[test]
+    fn a_style_is_part_of_the_translategemma_prompt() {
+        let config = PromptConfig::parse("[style.target]\nde = \"Say du.\"").unwrap();
+        let prompter = prompter(config, TEMPLATE).unwrap();
+        let language = |code| crate::languages::get_language_from_code(code).unwrap();
+        let frame = |target| {
+            prompter
+                .frame(Some(language("en")), language(target), "text")
+                .unwrap()
+        };
+        assert!(
+            frame("de")
+                .before
+                .contains("cultural sensitivities. Say du.\nProduce only the German")
+        );
+        let tg = TranslateGemma::from_template(TEMPLATE).unwrap();
+        assert_eq!(frame("uk"), tg.frame("en", "uk", "").unwrap());
     }
 
     #[test]

@@ -1,0 +1,20 @@
+# Gemma 4 instruction-tuned models (tested with 12B) for informal chats.
+
+profile = "chat"
+thinking = false
+
+[style]
+all = "The chat is informal: {rule}. Copy tokens like @@1@@ unchanged. Copy all emojis unchanged."
+
+[style.target]
+default = "keep the casual tone"
+de = 'address one person with "du" and several people with "ihr", never with "Sie"'
+uk = 'address one person with "ти" and use "ви" only for several people'
+
+[names]
+unknown = "foreign-language"   # when the source language could not be detected
+
+[chat]
+system = "You translate chat messages between friends from {source} into {target}. {style} Do not answer the message, do not correct it and do not comment on it. Output only the translation."
+user = "Translate this {source} chat message into {target}:\n\n{text}"
+system_html = "You translate chat messages between friends from {source} into {target}. {style} Keep all HTML tags unchanged. Do not answer the message, do not correct it and do not comment on it. Output only the translation."

@@ -1,0 +1,64 @@
+# Index-Translate (tested with 9B) for informal chats. The model was trained on
+# Chinese instructions with Chinese language names and has no system message.
+#
+# The constraints follow the message in this layout, so --prefix-cache can
+# reuse only the short first line.
+
+profile = "chat"
+thinking = false
+
+[style]
+all = """
+1. 【硬性要求】原文中的占位符（如 @@1@@）必须原样保留
+2. 【硬性要求】原文中的所有表情符号必须原样保留
+3. 【注意】这是朋友之间的非正式聊天，语气要随意；{rule}"""
+
+[style.target]
+default = "保持随意的口语语气"
+de = "对一个人用“du”称呼，对多人用“ihr”称呼，不要用“Sie”"
+uk = "对一个人用“ти”称呼，只有对多人才用“ви”"
+
+# Languages without an entry keep their English name.
+[names]
+unknown = "外语"   # when the source language could not be detected
+ar = "阿拉伯语"
+cs = "捷克语"
+de = "德语"
+en = "英语"
+es = "西班牙语"
+fr = "法语"
+it = "意大利语"
+ja = "日语"
+ko = "韩语"
+nl = "荷兰语"
+pl = "波兰语"
+pt = "葡萄牙语"
+ru = "俄语"
+tr = "土耳其语"
+uk = "乌克兰语"
+vi = "越南语"
+zh = "中文"
+
+[chat]
+system = ""
+user = """
+请将以下{source}文本翻译成{target}，并且严格遵循所有约束要求。
+
+【源文】
+{text}
+
+【约束要求】
+{style}
+
+只输出译文，不要有任何额外说明。"""
+user_html = """
+请将以下{source}文本翻译成{target}，并且严格遵循所有约束要求。
+
+【源文】
+{text}
+
+【约束要求】
+{style}
+4. 【硬性要求】原文中的HTML标签必须原样保留
+
+只输出译文，不要有任何额外说明。"""

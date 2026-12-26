@@ -79,6 +79,8 @@ RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin lten
     && chown ltengine /models
 
 COPY --from=builder /out/ltengine /usr/local/bin/ltengine
+# Ready-made files for LTENGINE_PROMPT_CONFIG.
+COPY prompts /usr/local/share/ltengine/prompts
 
 # Models are downloaded once into /models (Hugging Face cache layout) or
 # mounted there and selected with LTENGINE_MODEL_FILE.

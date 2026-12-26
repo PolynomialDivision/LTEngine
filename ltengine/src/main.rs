@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 mod api;
 mod banner;
 mod cache;
+mod chat_template;
 mod engine;
 mod error_response;
 mod formatting;
@@ -24,10 +26,12 @@ mod markup;
 mod metrics;
 mod models;
 mod prompt;
+mod prompt_config;
 
 use engine::{Engine, EngineConfig};
 use loader::{GpuLayers, LoadConfig};
 use models::{DEFAULT_MODEL, MODELS};
+use prompt_config::PromptConfig;
 
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
@@ -55,6 +59,10 @@ pub struct Args {
     /// Path to a local .gguf model file
     #[arg(long, env = "LTENGINE_MODEL_FILE", default_value = "")]
     model_file: String,
+
+    /// TOML file with the prompt profile, texts and style (see prompts/)
+    #[arg(long, env = "LTENGINE_PROMPT_CONFIG")]
+    prompt_config: Option<PathBuf>,
 
     /// Require this API key for requests
     #[arg(
@@ -135,8 +143,13 @@ pub struct Args {
 }
 
 impl Args {
-    fn engine_config(&self) -> EngineConfig {
-        EngineConfig {
+    fn engine_config(&self) -> anyhow::Result<EngineConfig> {
+        // An empty variable means "not set", as in compose files.
+        let prompt = match &self.prompt_config {
+            Some(path) if !path.as_os_str().is_empty() => PromptConfig::load(path)?,
+            _ => PromptConfig::default(),
+        };
+        Ok(EngineConfig {
             model: self.model.clone(),
             model_file: self.model_file.clone(),
             load: LoadConfig {
@@ -160,10 +173,11 @@ impl Args {
                 },
                 parallel: self.parallel,
             },
+            prompt,
             max_new_tokens: self.max_new_tokens.max(1),
             queue_size: self.queue_size,
             queue_timeout: Duration::from_secs(self.queue_timeout),
-        }
+        })
     }
 }
 
@@ -206,7 +220,10 @@ async fn main() -> std::io::Result<()> {
     // The HTTP server comes up while the model downloads/loads so that health
     // checks and clients get a clear "loading" answer instead of connection errors.
     let metrics = Arc::new(metrics::Metrics::default());
-    let engine = Engine::start(args.engine_config(), metrics.clone());
+    let config = args
+        .engine_config()
+        .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
+    let engine = Engine::start(config, metrics.clone());
     let state = web::Data::new(api::AppState {
         args: args.clone(),
         engine,

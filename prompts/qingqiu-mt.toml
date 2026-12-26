@@ -1,0 +1,35 @@
+# Qingqiu-MT (tested with 9B) for informal chats. The model was trained on this
+# prompt layout, without a system message.
+
+profile = "chat"
+thinking = false
+
+[style]
+all = "This is an informal chat message between friends: {rule}. Copy tokens like @@1@@ unchanged. Copy all emojis unchanged."
+
+[style.target]
+default = "keep the casual tone"
+de = 'address one person with "du" and several people with "ihr", never with "Sie"'
+uk = 'address one person with "ти" and use "ви" only for several people'
+
+[names]
+unknown = "foreign-language"   # when the source language could not be detected
+
+[chat]
+system = ""
+user = """
+Translate the following {source} text into {target}. Strictly follow the instruction below. Output only the translation.
+
+instruction:
+{style} Do not correct or comment on the text. Output only the translation.
+
+text:
+{text}"""
+user_html = """
+Translate the following {source} text into {target}. Strictly follow the instruction below. Output only the translation.
+
+instruction:
+{style} Keep all HTML tags unchanged. Do not correct or comment on the text. Output only the translation.
+
+text:
+{text}"""
