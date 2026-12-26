@@ -87,7 +87,9 @@ Without further options TranslateGemma gets Google's prompt, and every other mod
 profile = "auto"            # or "translategemma", "chat"
 
 [style]
-all = "This is an informal chat: {rule}. Copy tokens like @@1@@ and all emojis unchanged."
+all = "This is an informal chat: {rule}.{if_placeholder}{if_emoji}"
+if_placeholder = " Copy tokens like @@1@@ unchanged."   # only for messages with such a token
+if_emoji = " Copy all emojis unchanged."                 # only for messages with an emoji
 
 [style.target]              # {rule}, by target language
 default = "keep the casual tone"
@@ -103,6 +105,7 @@ user = "{text}"
  * **TranslateGemma** keeps its own prompt. The style becomes one more sentence of it; `[chat]` and `[names]` do not apply.
  * **Chat models** get `system` and `user` through the chat template in the GGUF, with reasoning switched off (`thinking = true` leaves it on). `system = ""` sends no system message. If the template has no system role, both texts go into the user message. If it cannot be rendered at all, LTEngine uses llama.cpp's built-in version of it. The log names the one in use. Earlier versions always sent one user message, so chat models with a system role may word some translations differently than before.
  * Placeholders are `{source}`, `{target}`, `{source_code}`, `{target_code}`, `{style}`, and `{text}` exactly once in `user`. `system_html` and `user_html` replace the two texts for `format: "html"`. `[names]` overrides language names.
+ * **Conditional rules:** models tend to make up what a rule names. Told to keep tokens like `@@1@@`, TranslateGemma 12B added one to several translations of messages without any. So `if_placeholder` is only in the prompt of a message that contains `@@`, digits and `@@`, and `if_emoji` only in that of a message with an emoji. `{if_placeholder}` and `{if_emoji}` mark their places in `style.all`. The texts are used exactly as written, so spaces and commas around them belong into the texts; they can contain the language placeholders.
  * Mistakes in the file stop LTEngine at startup.
 
 A message is only ever text to the model: templates and placeholders are not applied to it, and control tokens in it (`<end_of_turn>`, `<|im_start|>`, …) are passed on as plain characters. A reasoning block in the output is removed.
@@ -134,7 +137,7 @@ LTEngine is tuned so that if startup succeeds, requests cannot run out of GPU me
 | `--flash-attn` (`LTENGINE_FLASH_ATTN`)        | `auto`  | `auto`, `on`, `off`                                  |
 | `--max-new-tokens` (`LTENGINE_MAX_NEW_TOKENS`)| 2048    | Hard cap on generated tokens                         |
 | `--parallel` (`LTENGINE_PARALLEL`)            | 1       | Translations generated together (KV cache × n)       |
-| `--prefix-cache` (`LTENGINE_PREFIX_CACHE`)    | 0       | Language pairs whose prompt start is kept (costs RAM) |
+| `--prefix-cache` (`LTENGINE_PREFIX_CACHE`)    | 0       | Prompt starts to keep, at least one per language pair (costs RAM) |
 | `--queue-size` (`LTENGINE_QUEUE_SIZE`)        | 16      | Waiting requests before `503`                        |
 | `--queue-timeout` (`LTENGINE_QUEUE_TIMEOUT`)  | 60      | Seconds a request may wait                           |
 | `--cache-size` (`LTENGINE_CACHE_SIZE`)        | 0       | In-memory LRU of translations (keeps text in RAM)    |
@@ -145,12 +148,12 @@ LTEngine is tuned so that if startup succeeds, requests cannot run out of GPU me
 
 ### Reusing the prompt start
 
-For a short message most of the prompt is instructions, and they are the same for all messages of a language pair. `--prefix-cache 6` keeps the model state after these instructions for the six most recently used pairs. The next message of a pair starts from there.
+For a short message most of the prompt is instructions, and they are the same for all messages of a language pair. `--prefix-cache 6` keeps the model state after the six most recently used instructions. The next message with the same instructions starts from there.
 
 Only the static part is ever kept. The state is computed from the template text alone, in an empty sequence, before any token of a message is decoded; a sequence that has seen a message is never saved. If a prompt does not start with exactly these tokens, it is computed in full. Whether a prompt start was restored or computed makes no difference to the translation. Turning the cache on does change some translations, though: it splits the computation of the prompt in two, which rounds differently, and where two wordings are almost equally likely the model may pick the other one. With two 12B models that affected 4 and 7 of 28 test translations.
 
- * **Memory:** with a 12B Gemma, one state takes 0.35 to 0.4 MB per token of the instructions, 25 to 30 MB for the prompts of TranslateGemma and `prompts/gemma4.toml`. It lives in RAM, also when the model is on the GPU. `--kv-cache-type q8_0` about halves it. The log shows the size of every new state.
- * **How many:** one per source and target language. Models with different texts for HTML need another one for each pair used with HTML.
+ * **Memory:** with a 12B Gemma, one state takes 0.35 to 0.4 MB per token of the instructions, so up to 40 MB for 100 tokens. It lives in RAM, also when the model is on the GPU. `--kv-cache-type q8_0` about halves it. The log shows the size of every new state.
+ * **How many:** one per language pair and per combination of the conditional rules in use, at most four per pair. Most messages have neither a placeholder nor an emoji. Where emojis are common, twice the number of pairs is a sensible size. Models with different texts for HTML need the same again for HTML requests.
  * **What is gained** depends on the prompt: everything before the message is reused, nothing after it. `prompts/index-translate.toml` puts its rules after the message, so there is little to reuse.
 
 ### Larger models on a small GPU
