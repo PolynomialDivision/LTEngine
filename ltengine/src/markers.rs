@@ -1,4 +1,4 @@
-//! Keeps control tokens out of messages.
+//! Keeps control tokens out of messages, and out of translations.
 //!
 //! A prompt is tokenized with special-token parsing on, because the template
 //! writes its turn markers as text. A message that contains `<end_of_turn>`
@@ -8,12 +8,19 @@
 //! Parsing off is not enough: llama.cpp still recognises tokens of the type
 //! "user-defined", and some models file `<|channel>` or `<think>` under it.
 //! Those are cut in two, which leaves ordinary text.
+//!
+//! In the other direction, a model that is unsure of a word sometimes writes
+//! a control token in its place: Gemma 4 put `<audio|>` into a sentence,
+//! TranslateGemma answered with `<|file_separator|>`. A translation has no use
+//! for them, so [`never_written`] lists them for the sampler.
 
 use std::collections::HashMap;
 
+use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::token_type::LlamaTokenAttr;
 use llama_cpp_2::vocab::LlamaVocab;
 
+use crate::formatting::OUTPUT_MARKERS;
 use crate::prompt::Frame;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,9 +59,7 @@ impl Markers {
     fn new(tokens: impl IntoIterator<Item = (String, bool)>) -> Self {
         let mut markers = Markers::default();
         for (text, always_parsed) in tokens {
-            // Whitespace is content, whatever type its token has.
-            let blank = |c: char| c.is_whitespace() || c == '\u{2581}';
-            if text.chars().count() < 2 || text.chars().all(blank) {
+            if content_like(&text) {
                 continue;
             }
             markers.longest = markers.longest.max(text.len());
@@ -114,6 +119,31 @@ impl Markers {
     }
 }
 
+/// Whitespace and single characters are content, whatever type their token
+/// has.
+fn content_like(text: &str) -> bool {
+    let blank = |c: char| c.is_whitespace() || c == '\u{2581}';
+    text.chars().count() < 2 || text.chars().all(blank)
+}
+
+/// The control tokens that are never part of a translation: all of them but
+/// the end of generation and the markers `clean_model_output` takes out of
+/// the output (a reasoning block, the end of a turn).
+pub fn never_written(vocab: &LlamaVocab) -> Vec<LlamaToken> {
+    vocab
+        .tokens()
+        .filter(|&token| {
+            let text = vocab.text(token).and_then(|text| text.to_str().ok());
+            stray(vocab.is_control(token), vocab.is_eog(token), text)
+        })
+        .collect()
+}
+
+fn stray(control: bool, end_of_generation: bool, text: Option<&str>) -> bool {
+    let wanted = |text| OUTPUT_MARKERS.contains(&text) || content_like(text);
+    control && !end_of_generation && !text.is_some_and(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +169,29 @@ mod tests {
             before: before.into(),
             after: after.into(),
         }
+    }
+
+    #[test]
+    fn only_stray_control_tokens_are_never_written() {
+        // control, end of generation, text
+        assert!(stray(true, false, Some("<audio|>")));
+        assert!(stray(true, false, Some("<|file_separator|>")));
+        assert!(stray(true, false, Some("<bos>")));
+        assert!(stray(true, false, Some("<start_of_turn>")));
+        assert!(stray(true, false, None));
+        // text, also of the type "user-defined" (Gemma's line breaks and HTML tags)
+        assert!(!stray(false, false, Some("Hallo")));
+        assert!(!stray(false, false, Some("<b>")));
+        // the end of the answer
+        assert!(!stray(true, true, Some("<turn|>")));
+        assert!(!stray(true, true, Some("<eos>")));
+        // what clean_model_output expects and removes
+        for marker in OUTPUT_MARKERS {
+            assert!(!stray(true, false, Some(marker)), "{marker}");
+        }
+        // whitespace, whatever its type
+        assert!(!stray(true, false, Some("\n\n")));
+        assert!(!stray(true, false, Some("\u{2581}")));
     }
 
     #[test]

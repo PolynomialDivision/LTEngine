@@ -108,7 +108,7 @@ user = "{text}"
  * **Conditional rules:** models tend to make up what a rule names. Told to keep tokens like `@@1@@`, TranslateGemma 12B added one to several translations of messages without any. So `if_placeholder` is only in the prompt of a message that contains `@@`, digits and `@@`, and `if_emoji` only in that of a message with an emoji. `{if_placeholder}` and `{if_emoji}` mark their places in `style.all`. The texts are used exactly as written, so spaces and commas around them belong into the texts; they can contain the language placeholders.
  * Mistakes in the file stop LTEngine at startup.
 
-A message is only ever text to the model: templates and placeholders are not applied to it, and control tokens in it (`<end_of_turn>`, `<|im_start|>`, …) are passed on as plain characters. A reasoning block in the output is removed.
+A message is only ever text to the model: templates and placeholders are not applied to it, and control tokens in it (`<end_of_turn>`, `<|im_start|>`, …) are passed on as plain characters. A reasoning block in the output is removed. The model in turn never writes a control token into a translation: apart from the end of its answer and the markers of a reasoning block they are ruled out when it picks its next token (Gemma 4 otherwise put an `<audio|>` into a sentence now and then).
 
 ## GPU memory and performance
 

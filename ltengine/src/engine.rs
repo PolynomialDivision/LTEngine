@@ -29,6 +29,7 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::token::logit_bias::LlamaLogitBias;
 use llama_cpp_2::vocab::LlamaVocab;
 use serde::Serialize;
 use tokio::sync::oneshot;
@@ -38,7 +39,7 @@ use crate::chat_template::SpecialTokens;
 use crate::formatting::{clean_model_output, match_source_style};
 use crate::languages::Language;
 use crate::loader::{self, GpuLayers, LoadConfig};
-use crate::markers::Markers;
+use crate::markers::{self, Markers};
 use crate::markup;
 use crate::metrics::Metrics;
 use crate::prefix_cache::{PrefixCache, StaticPrefix};
@@ -735,6 +736,24 @@ fn panicked() -> EngineError {
     EngineError::Internal(anyhow!("inference panicked"))
 }
 
+/// Translation wants the single most likely output: greedy decoding, which
+/// is deterministic. Control tokens that no translation contains are never
+/// picked (see `markers`); the model then writes the most likely text.
+fn text_sampler(model: &LlamaModel) -> LlamaSampler {
+    let never: Vec<LlamaLogitBias> = markers::never_written(&model.vocab())
+        .into_iter()
+        .map(|token| LlamaLogitBias::new(token, f32::NEG_INFINITY))
+        .collect();
+    debug!(
+        tokens = never.len(),
+        "control tokens ruled out of the output"
+    );
+    LlamaSampler::chain_simple([
+        LlamaSampler::logit_bias(model.n_vocab(), &never),
+        LlamaSampler::greedy(),
+    ])
+}
+
 struct Worker<'m> {
     model: &'m LlamaModel,
     ctx: LlamaContext<'m>,
@@ -765,9 +784,7 @@ impl<'m> Worker<'m> {
             info,
             batch: LlamaBatch::new(n_batch, 1),
             n_batch,
-            // Translation wants the single most likely output: greedy decoding
-            // is deterministic and needs no sampling chain.
-            sampler: LlamaSampler::greedy(),
+            sampler: text_sampler(model),
             max_new_tokens: config.max_new_tokens,
             queue_timeout: config.queue_timeout,
             parallel: config.load.parallel as usize,
@@ -1301,6 +1318,33 @@ mod tests {
         }
         eprintln!("{path}: {known:?}");
         assert!(!known.is_empty());
+
+        // What the sampler never picks: control tokens, but not the end of an
+        // answer and not what `clean_model_output` expects.
+        let never = markers::never_written(&vocab);
+        assert!(!never.is_empty());
+        assert!(
+            never
+                .iter()
+                .all(|t| vocab.is_control(*t) && !vocab.is_eog(*t))
+        );
+        for marker in crate::formatting::OUTPUT_MARKERS {
+            if let [id] = vocab.tokenize(marker.as_bytes(), false, true)[..] {
+                assert!(!never.contains(&id), "{marker}");
+            }
+        }
+        for marker in [
+            "<audio|>",
+            "<image|>",
+            "<|file_separator|>",
+            "<|fim_middle|>",
+        ] {
+            if let [id] = vocab.tokenize(marker.as_bytes(), false, true)[..] {
+                assert_eq!(never.contains(&id), vocab.is_control(id), "{marker}");
+                eprintln!("{marker}: never written: {}", never.contains(&id));
+            }
+        }
+        eprintln!("{} control tokens are never written", never.len());
     }
 
     /// The model of the tests that translate: set `LTENGINE_TEST_MODEL` to a

@@ -9,6 +9,19 @@ const REASONING: [(&str, &str); 2] = [("<|channel>thought", "<channel|>"), ("<th
 /// What models write at the end of a turn if it is not an end token.
 const END_OF_TURN: [&str; 4] = ["<end_of_turn>", "<eos>", "<turn|>", "<|im_end|>"];
 
+/// The tokens of the markers above. A model may write them besides text:
+/// `clean_model_output` takes them out again.
+pub const OUTPUT_MARKERS: [&str; 8] = [
+    "<|channel>",
+    "<channel|>",
+    "<think>",
+    "</think>",
+    "<end_of_turn>",
+    "<eos>",
+    "<turn|>",
+    "<|im_end|>",
+];
+
 /// Strip model control markers from raw generated text.
 ///
 /// Only removes markers in the positions where models emit them (reasoning
@@ -102,6 +115,17 @@ pub fn match_source_style(source: &str, translation: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_markers_cover_what_is_cleaned() {
+        for (start, end) in REASONING {
+            assert!(OUTPUT_MARKERS.iter().any(|token| start.starts_with(token)));
+            assert!(OUTPUT_MARKERS.contains(&end));
+        }
+        for marker in END_OF_TURN {
+            assert!(OUTPUT_MARKERS.contains(&marker));
+        }
+    }
 
     #[test]
     fn cleanup_only_removes_control_markers_at_the_edges() {
